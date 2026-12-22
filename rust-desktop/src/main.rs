@@ -70,7 +70,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
     TrackPopupMenu, SPI_GETWORKAREA, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IMAGE_ICON, LR_LOADFROMFILE, MB_ICONINFORMATION,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IMAGE_ICON, LR_LOADFROMFILE, MB_ICONINFORMATION,
     MB_ICONWARNING, MB_OK, MB_YESNO, IDYES, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_ACTIVE, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE,
@@ -406,6 +406,9 @@ pub struct AppState {
     pub popup_dragging: bool,
     pub popup_drag_dx: i32,
     pub popup_drag_dy: i32,
+    pub main_dragging: bool,
+    pub main_drag_dx: i32,
+    pub main_drag_dy: i32,
     pub last_popup_query: String,
     pub lang_hits: Vec<(RECT, Action)>,
     pub lang_hover: Option<Action>,
@@ -2706,6 +2709,19 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_INDEX_RESULT => { app.on_index_result(); LRESULT(0) }
         WM_POLL_CAPTURE => { app.poll_capture(); LRESULT(0) }
         WM_MOUSEMOVE => {
+            if app.main_dragging {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rc);
+                let w = rc.right - rc.left;
+                let h = rc.bottom - rc.top;
+                let wa = work_area();
+                let nx = (pt.x - app.main_drag_dx).max(wa.left - w + app.s(120)).min(wa.right - app.s(120));
+                let ny = (pt.y - app.main_drag_dy).max(wa.top).min(wa.bottom - app.s(120));
+                let _ = SetWindowPos(hwnd, HWND_TOP, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                return LRESULT(0);
+            }
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let hit = AppState::hit_at(&app.main_hits, POINT { x, y });
@@ -2722,11 +2738,28 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
             if let Some(act) = AppState::hit_at(&hits, POINT { x, y }) {
                 app.perform_action(act);
             } else if y < app.s(78) {
-                let _ = ReleaseCapture();
-                let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN_CONST, WPARAM(HTCAPTION_CONST), LPARAM(0));
+                app.main_dragging = true;
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rc);
+                app.main_drag_dx = pt.x - rc.left;
+                app.main_drag_dy = pt.y - rc.top;
+                SetCapture(hwnd);
             } else {
                 app.hide_lang();
             }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if app.main_dragging {
+                app.main_dragging = false;
+                let _ = ReleaseCapture();
+            }
+            LRESULT(0)
+        }
+        0x0215 => {
+            app.main_dragging = false;
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -3201,6 +3234,9 @@ fn main() {
         popup_dragging: false,
         popup_drag_dx: 0,
         popup_drag_dy: 0,
+        main_dragging: false,
+        main_drag_dx: 0,
+        main_drag_dy: 0,
         last_popup_query: String::new(),
         lang_hits: Vec::new(),
         lang_hover: None,
