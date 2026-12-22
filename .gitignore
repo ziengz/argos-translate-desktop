@@ -149,3 +149,6 @@ models/
 
 # Keep the packaging spec template in the repository
 !packaging/ArgosTranslate.spec
+
+# Local backup files from development
+rust-desktop/src/*_backup.txt

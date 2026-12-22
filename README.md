@@ -4,6 +4,34 @@
 
 > 翻译模型在本地运行，不需要上传文本；词典释义来自在线词典接口，需要联网。
 
+## Rust 原生版（`rust-desktop/`）
+
+仓库同时包含低内存占用的 Rust 原生重写版，界面与功能同 Python 版保持一致，推荐普通用户使用。
+
+- 可执行文件：`ArgosTranslateRust.exe`（约 2.3 MB，需与 `backend/`、`models/piper_voices/` 放在同一目录）
+- 翻译与语音模型仍复用本地 Python 后端 worker 与 Piper 模型；划词监听、窗口、绘制、托盘、剪贴板、词典查询均由 Rust 原生实现
+- 数据路径与 Python 版一致；开机自启注册表值名为 `ArgosTranslateRust`
+
+构建（需 Rust 工具链）：
+
+```powershell
+cd rust-desktop
+cargo build --release
+# 产物：target\release\argos-translate-rust.exe
+```
+
+打包发布目录结构：
+
+```text
+ArgosRustRelease/
+├─ ArgosTranslateRust.exe
+├─ backend/
+│  ├─ argos_worker.py
+│  ├─ packages_worker.py
+│  └─ tts_worker.py
+└─ models/piper_voices/...
+```
+
 ## 功能特性
 
 - **暖色无边框界面**：米色背景 `#F6F0E7`、卡片 `#FFFCF8`、陶土橙强调色，右上角仅保留最小化和关闭，支持拖动窗口。
@@ -49,6 +77,11 @@ argos-translate-desktop/
 │  ├─ mouse_hook_helper.cpp    # 原生监听程序源码
 │  ├─ make_icon.py             # 图标生成脚本
 │  └─ icon.ico                 # exe 图标
+├─ rust-desktop/               # Rust 原生重写版（推荐）
+│  ├─ src/main.rs              # 窗口、划词监听、托盘、词典、历史
+│  ├─ src/ui.rs                # GDI/GDI+ 自绘界面
+│  ├─ backend/*.py             # 翻译 / 语言包 / Piper 语音 worker
+│  └─ resources/icon.ico       # 橙色“译”图标
 ├─ models/piper_voices/        # Piper 语音模型（体积较大，不入库，需自行下载）
 ├─ 启动Argos翻译.bat            # Windows 一键启动脚本（自动清理旧实例）
 ├─ requirements.txt            # Argos Translate 核心依赖
