@@ -2921,6 +2921,9 @@ class GUIWindow(QMainWindow):
         self._last_detected_code = None
         self.packages_window = None
         self._settings_window = None
+        self._force_quit = False
+        self._tray_icon = None
+        self._tray_message_shown = False
 
         # Debounce timers
         self.debounce_timer = QTimer(self)
@@ -2940,6 +2943,7 @@ class GUIWindow(QMainWindow):
         self._build_ui()
         self.popup = TranslatePopup(self)
         self._popup_thread = None
+        self._setup_tray_icon()
         self.main_dictionary_ready.connect(self._on_main_dict_result)
 
         self.load_languages()
@@ -2998,7 +3002,7 @@ class GUIWindow(QMainWindow):
         self.close_button = QPushButton("✕")
         self.close_button.setObjectName("windowCloseButton")
         self.close_button.setCursor(Qt.PointingHandCursor)
-        self.close_button.setToolTip("关闭")
+        self.close_button.setToolTip("关闭到托盘（划词翻译继续运行）")
         self.close_button.clicked.connect(self.close)
 
         header_layout.addWidget(logo)
@@ -4013,7 +4017,69 @@ class GUIWindow(QMainWindow):
                 self.refresh_history()
                 self.update_bottom_page(self.left_textEdit.toPlainText())
 
+    def _setup_tray_icon(self):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(self)
+        tray.setIcon(self.windowIcon())
+        tray.setToolTip("Argos 翻译 · 划词翻译运行中")
+        menu = QMenu(self)
+        show_action = menu.addAction("显示主界面")
+        show_action.triggered.connect(self.show_main_window)
+        quit_action = menu.addAction("退出程序")
+        quit_action.triggered.connect(self.quit_application)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray_icon = tray
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self.show_main_window()
+
+    def show_main_window(self):
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_application(self):
+        self._force_quit = True
+        try:
+            if self._tray_icon is not None:
+                self._tray_icon.hide()
+        except Exception:
+            pass
+        self.close()
+        QApplication.quit()
+
     def closeEvent(self, event):
+        # Clicking the close button hides to the system tray instead of
+        # quitting, so the Raw Input mouse hook and selection translation
+        # keep working in the background.
+        if not getattr(self, "_force_quit", False) and self._tray_icon is not None:
+            event.ignore()
+            try:
+                self.popup.close()
+            except Exception:
+                pass
+            self.hide()
+            if not self._tray_message_shown:
+                self._tray_message_shown = True
+                self._tray_icon.showMessage(
+                    "Argos 翻译",
+                    "已最小化到托盘，划词翻译仍在运行。\n点击托盘图标可重新打开，右键可退出程序。",
+                    QSystemTrayIcon.Information,
+                    3500,
+                )
+            return
+        try:
+            if self._tray_icon is not None:
+                self._tray_icon.hide()
+        except Exception:
+            pass
         try:
             self.popup.close()
         except Exception:
@@ -4046,6 +4112,8 @@ class GUIApplication:
         except Exception:
             pass
         self.app = QApplication([])
+        # Hiding the main window to the tray must not end the event loop.
+        self.app.setQuitOnLastWindowClosed(False)
         self.app.setStyle("Fusion")
         self.app.setFont(QFont("Microsoft YaHei UI", 11))
         self.app.setStyleSheet(APP_STYLESHEET)
