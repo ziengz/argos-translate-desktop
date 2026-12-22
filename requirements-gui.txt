@@ -1,0 +1,4 @@
+PyQt5>=5.15
+pywin32>=306
+requests>=2.31
+piper-tts>=1.9.2
