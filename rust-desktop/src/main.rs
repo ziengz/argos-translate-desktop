@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM, HANDLE, HGLOBAL,
+    BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM, HANDLE, HGLOBAL,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
@@ -45,13 +45,14 @@ use windows::Win32::System::DataExchange::{
     SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OPENFILENAMEW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
     OFN_PATHMUSTEXIST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus, keybd_event, KEYBD_EVENT_FLAGS,
+    GetAsyncKeyState, MapVirtualKeyW, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus, keybd_event, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, MAP_VIRTUAL_KEY_TYPE,
 };
 use windows::Win32::UI::Input::{
@@ -65,14 +66,17 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HICON, IsWindowVisible,
+    GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    HICON, IsWindowVisible,
     KillTimer, LoadCursorW, LoadImageW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
+    BringWindowToTop, GetForegroundWindow, SwitchToThisWindow,
     RegisterClassW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
     TrackPopupMenu, SPI_GETWORKAREA, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
     HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IMAGE_ICON, LR_LOADFROMFILE, MB_ICONINFORMATION,
     MB_ICONWARNING, MB_OK, MB_YESNO, IDYES, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
+    WS_EX_NOACTIVATE,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_ACTIVE, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE,
     WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETTEXT, WM_INPUT, WM_KILLFOCUS, WM_LBUTTONDOWN,
@@ -2188,7 +2192,10 @@ impl AppState {
         }
     }
     pub fn hide_to_tray(&mut self) {
-        unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
+        if self.popup.visible && !self.popup.pinned { self.hide_popup(); }
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
         if self.tray_added {
             use std::sync::atomic::AtomicBool;
             static SHOWN: AtomicBool = AtomicBool::new(false);
@@ -2198,11 +2205,16 @@ impl AppState {
         }
     }
     pub fn show_main_window(&mut self) {
+        // Activate and raise the main window while the popup is still visible:
+        // hiding the foreground popup first leaves Windows' foreground/focus
+        // pointer on the hidden window, after which activation calls fail.
+        unsafe { force_foreground(self.hwnd); }
+        if self.popup.visible && !self.popup.pinned { self.hide_popup(); }
+        if unsafe { IsWindowVisible(self.hwnd_lang).as_bool() } { self.hide_lang(); }
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = ShowWindow(self.hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, None, false);
+            if !self.popup.pinned { let _ = SetFocus(self.hwnd); }
+            let _ = InvalidateRect(self.hwnd, None, false);
+            let _ = UpdateWindow(self.hwnd);
         }
     }
     pub fn quit(&mut self) {
@@ -2314,12 +2326,11 @@ impl AppState {
         }
         unsafe {
             if self.hwnd_popup.0.is_null() { return; }
-            // Temporarily hide while resizing to avoid flicker.
+            // Non-activating show: the popup must never become foreground or
+            // take focus away from the window the user was using.
             self.popup_resize_and_reposition(true, true);
-            let _ = ShowWindow(self.hwnd_popup, SW_SHOW);
-            let _ = SetWindowPos(self.hwnd_popup, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-            let _ = SetForegroundWindow(self.hwnd_popup);
-            let _ = SetFocus(self.hwnd_popup);
+            let _ = ShowWindow(self.hwnd_popup, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(self.hwnd_popup, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd_popup, None, false);
         }
     }
@@ -2358,7 +2369,7 @@ impl AppState {
         unsafe {
             let rgn = windows::Win32::Graphics::Gdi::CreateRoundRectRgn(0, 0, w + 1, h + 1, self.s(28), self.s(28));
             let _ = SetWindowRgn(self.hwnd_popup, rgn, true);
-            let flags = if initial { SWP_SHOWWINDOW } else { SWP_NOACTIVATE | SWP_SHOWWINDOW };
+            let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
             let _ = SetWindowPos(self.hwnd_popup, HWND_TOPMOST, px, py, w, h, flags);
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd_popup, None, false);
         }
@@ -2370,6 +2381,8 @@ impl AppState {
         self.popup.user_moved = false;
         self.popup.loading = false;
         unsafe {
+            // The popup is WS_EX_NOACTIVATE, so hiding it never leaves
+            // foreground/activation/focus pointing at a hidden window.
             if !self.hwnd_popup.0.is_null() { let _ = ShowWindow(self.hwnd_popup, SW_HIDE); }
         }
     }
@@ -2378,7 +2391,6 @@ impl AppState {
         unsafe {
             if !self.hwnd_popup.0.is_null() {
                 let _ = SetWindowPos(self.hwnd_popup, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                if self.popup.pinned { let _ = SetForegroundWindow(self.hwnd_popup); }
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd_popup, None, false);
             }
         }
@@ -2426,6 +2438,15 @@ impl AppState {
         let dw_type = *(buf.as_ptr() as *const u32);
         if dw_type != 0 { return; }
         let flags = *(buf.as_ptr().add(28) as *const u16);
+        // Global left-button observer: dismiss unpinned popup on outside click.
+        if flags & 0x0001 != 0 && self.popup.visible && !self.popup.pinned {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let rc = self.popup.rect;
+            if pt.x < rc.left || pt.x >= rc.right || pt.y < rc.top || pt.y >= rc.bottom {
+                self.hide_popup();
+            }
+        }
         if flags & RI_MOUSE_BUTTON_5_DOWN != 0 {
             self.press_start = Some(Instant::now());
             self.press_fired = false;
@@ -2509,6 +2530,35 @@ fn center_window_over(hwnd: HWND, owner: HWND) {
     }
 }
 
+// Bring a window to the foreground even when the process does not currently
+// own the foreground lock (e.g. invoked from a tray-icon callback). Without
+// attaching to the foreground thread, SetForegroundWindow silently fails and
+// keyboard focus can remain stuck on a hidden top-level window.
+unsafe fn force_foreground(hwnd: HWND) {
+    if hwnd.0.is_null() { return; }
+    let fg = GetForegroundWindow();
+    let fg_tid = GetWindowThreadProcessId(fg, None);
+    let cur_tid = GetCurrentThreadId();
+    let attached = fg_tid != 0 && fg_tid != cur_tid
+        && AttachThreadInput(cur_tid, fg_tid, BOOL(1)).as_bool();
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    let _ = ShowWindow(hwnd, SW_RESTORE);
+    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    let _ = BringWindowToTop(hwnd);
+    let _ = SetActiveWindow(hwnd);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = SetFocus(hwnd);
+    if GetForegroundWindow() != hwnd {
+        SwitchToThisWindow(hwnd, true);
+    }
+    if attached {
+        let _ = AttachThreadInput(cur_tid, fg_tid, BOOL(0));
+    }
+    let _ = InvalidateRect(hwnd, None, false);
+    let _ = UpdateWindow(hwnd);
+}
+
 // ---------------------------------------------------------------------------
 // Window procedures
 // ---------------------------------------------------------------------------
@@ -2517,16 +2567,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     // DefWindowProc, which swallows the first mouse click. Handle explicitly.
     if msg == 0x0084 { return LRESULT(1); } // WM_NCHITTEST -> HTCLIENT
     if msg == 0x0021 {
-        // WM_MOUSEACTIVATE -> MA_ACTIVATE. Also explicitly activate our window
-        // (the process already owns the foreground, so this always succeeds).
+        // WM_MOUSEACTIVATE. Popup is WS_EX_NOACTIVATE: never activate it and
+        // never steal focus from the app the user is reading. Main window
+        // activates like a normal window (MA_ACTIVATE).
         let ptr = APP_PTR.load(Ordering::Relaxed);
         if !ptr.is_null() {
-            let app = &mut *ptr;
-            if hwnd == app.hwnd || hwnd == app.hwnd_popup {
-                let _ = SetForegroundWindow(hwnd);
-                if hwnd == app.hwnd && app.popup.visible && !app.popup.pinned {
-                    app.hide_popup();
-                }
+            let app = &*ptr;
+            if hwnd == app.hwnd_popup {
+                return LRESULT(3); // MA_NOACTIVATE
             }
         }
         return LRESULT(1);
@@ -2734,6 +2782,7 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            if app.popup.visible && !app.popup.pinned { app.hide_popup(); }
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let hits = app.main_hits.clone();
@@ -3311,7 +3360,7 @@ fn main() {
     let popup_title = wide("划词翻译");
     let popup = unsafe {
         CreateWindowExW(
-            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0),
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0),
             ptr_from_wide(&wide("ArgosRustPopup")), ptr_from_wide(&popup_title),
             windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(WS_POPUP.0),
             0, 0, s(500), s(160), None, None, hinst, None,
