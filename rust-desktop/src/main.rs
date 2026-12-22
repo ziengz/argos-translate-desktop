@@ -99,8 +99,10 @@ const EC_RIGHTMARGIN: u32 = 0x0002;
 const EM_SETCUEBANNER: u32 = 0x1501;
 const CF_UNICODETEXT: u32 = 13;
 const RIDEV_INPUTSINK_CONST: u32 = RIDEV_INPUTSINK.0;
-const RI_MOUSE_BUTTON_5_DOWN: u16 = 0x0400;
-const RI_MOUSE_BUTTON_5_UP: u16 = 0x0800;
+// Raw Input usButtonFlags: BUTTON_5 down=0x0100 up=0x0200.
+// (0x0400/0x0800 are vertical/horizontal WHEEL flags, not side buttons.)
+const RI_MOUSE_BUTTON_5_DOWN: u16 = 0x0100;
+const RI_MOUSE_BUTTON_5_UP: u16 = 0x0200;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const WM_TRANS_RESULT: u32 = WM_APP + 1;
 const WM_DICT_RESULT: u32 = WM_APP + 2;
@@ -3126,13 +3128,8 @@ fn main() {
     unsafe { let _ = SetProcessDPIAware(); }
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default() };
     let icon = load_app_icon();
-    let dpi = unsafe {
-        let dc = GetDC(None);
-        let d = if dc.0.is_null() { 96 } else { GetDeviceCaps(dc, LOGPIXELSX) };
-        ReleaseDC(None, dc);
-        d.max(96)
-    };
-    let scale = dpi as f32 / 96.0;
+    // Match the Python/PyQt version: fixed pixel layout (main window 1140x920).
+    let scale = 1.0f32;
     let gp_token = unsafe {
         let mut token: usize = 0;
         let input = GdiplusStartupInput {
