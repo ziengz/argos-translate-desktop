@@ -6,7 +6,6 @@
 
 ## 功能特性
 
-- **暖色无边框界面**：米色背景 `#F6F0E7`、卡片 `#FFFCF8`、陶土橙强调色，右上角仅保留最小化和关闭，支持拖动窗口。
 - **自动检测语言**：输入中文自动译为英语，输入英语自动译为中文，也可手动选择语言或交换方向。
 - **翻译历史**：窗口左下角显示当天翻译历史，点击即可复用；只保留当天记录，次日自动清理。
 - **在线词典释义**：输入单词或中文词语，窗口下方显示词典释义；释义里的英文词条可以点击，直接跳转到该词的翻译和详细释义。
@@ -130,27 +129,6 @@ $env:PYTHONPATH = (Get-Location).Path
 
 `启动Argos翻译.bat` 会在启动前结束旧的 Argos GUI / `argos_mouse_hook.exe` 进程，避免重复实例。
 
-## 打包 exe
-
-使用 PyInstaller 打包单文件 exe（输出目录不要放在代码目录内）：
-
-```powershell
-.\env\Scripts\pyinstaller.exe --noconfirm --clean `
-  --distpath ..\ArgosTranslateRelease `
-  --workpath build\pyinstaller_work `
-  packaging\ArgosTranslate.spec
-```
-
-打包完成后，将 `models\piper_voices\` 复制到 exe 同级目录：
-
-```text
-ArgosTranslateRelease/
-├─ ArgosTranslate.exe
-└─ models/piper_voices/...
-```
-
-即可直接双击 `ArgosTranslate.exe` 运行。翻译语言包仍然读取用户目录下的 Argos 语言包，可通过界面里的“语言包管理”下载。
-
 ## 数据与配置路径
 
 | 内容 | 路径 |
@@ -180,7 +158,6 @@ ArgosTranslateRelease/
 **词典没有显示释义？**
 - 词典释义来自在线接口，需要联网；翻译功能本身仍是离线的。
 
-**启动后任务栏图标是 Python 图标？**
 - 请使用 `启动Argos翻译.bat` 或打包后的 `ArgosTranslate.exe` 启动；程序已设置独立 AppUserModelID 和橙色“译”图标。
 
 ## 致谢与许可
