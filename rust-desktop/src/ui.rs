@@ -671,6 +671,46 @@ impl AppState {
             self.dict_content_h = 0;
             self.dict_scroll = 0;
         }
+
+        // Output box hover scrollbar: painted in the card gutter just to the
+        // right of the read-only output EDIT, only while the pointer is over
+        // the output area and the text actually overflows.
+        let (total, visible, first) = self.output_scroll_metrics();
+        let max_first = (total - visible).max(0);
+        self.out_scroll_track = RECT::default();
+        self.out_scroll_thumb = RECT::default();
+        self.out_scroll_max_first = max_first;
+        self.out_scroll_visible = visible;
+        if self.out_hover && max_first > 0 {
+            let out_right = s(1080);
+            let out_top = s(152);
+            let out_h = s(210);
+            let bw = s(6);
+            let track = RECT {
+                left: out_right + s(6),
+                top: out_top + s(6),
+                right: out_right + s(6) + bw,
+                bottom: out_top + out_h - s(6),
+            };
+            let track_h = (track.bottom - track.top).max(1);
+            let th = (((track_h as f32) * (visible as f32) / (total.max(1) as f32)).round() as i32)
+                .max(s(26))
+                .min(track_h);
+            let max_top = (track_h - th).max(0);
+            let ty = track.top + (max_top as i64 * first as i64 / max_first as i64) as i32;
+            let thumb = RECT { left: track.left, top: ty, right: track.right, bottom: ty + th };
+            gp_round_rect(g, track, bw / 2, Some(C_SOFT), None, 0.0);
+            gp_round_rect(
+                g,
+                thumb,
+                bw / 2,
+                Some(if self.out_scroll_dragging { C_MUTED } else { C_COUNTER }),
+                None,
+                0.0,
+            );
+            self.out_scroll_track = track;
+            self.out_scroll_thumb = thumb;
+        }
         gp_release(g);
     }
 

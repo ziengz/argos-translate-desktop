@@ -54,7 +54,7 @@ use windows::Win32::UI::Controls::Dialogs::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetFocus, MapVirtualKeyW, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus, keybd_event, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, MAP_VIRTUAL_KEY_TYPE,
+    KEYEVENTF_KEYUP, MAP_VIRTUAL_KEY_TYPE, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RIDEV_INPUTSINK,
@@ -101,6 +101,12 @@ const DT_NOPREFIX: u32 = 0x0800;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
 const EM_SETMARGINS: u32 = 0x00D3;
 const EM_SETRECT: u32 = 0x00B3;
+const EM_GETRECT: u32 = 0x00B2;
+const EM_LINESCROLL: u32 = 0x00B6;
+const EM_GETLINECOUNT: u32 = 0x00BA;
+const EM_LINEINDEX: u32 = 0x00BB;
+const EM_GETFIRSTVISIBLELINE: u32 = 0x00CE;
+const EM_POSFROMCHAR: u32 = 0x00D6;
 const EC_LEFTMARGIN: u32 = 0x0001;
 const EC_RIGHTMARGIN: u32 = 0x0002;
 const CF_UNICODETEXT: u32 = 13;
@@ -131,6 +137,7 @@ const TTS_POPUP_TARGET: u8 = 4;
 const WM_LBUTTONDBLCLK_C: u32 = 0x0203;
 const WM_RBUTTONDOWN_C: u32 = 0x0204;
 const WM_RBUTTONUP_C: u32 = 0x0205;
+const WM_MOUSELEAVE_C: u32 = 0x02A3;
 const WM_SETCURSOR_C: u32 = 0x0020;
 const IDC_SRC: i32 = 1001;
 const IDC_OUT: i32 = 1002;
@@ -412,6 +419,14 @@ pub struct AppState {
     pub copy_popup_reset: bool,
     pub tts_loading: Option<u8>,
     pub tts_spin: i32,
+    // Output box hover scrollbar (overlay, only while content overflows)
+    pub out_hover: bool,
+    pub out_scroll_track: RECT,
+    pub out_scroll_thumb: RECT,
+    pub out_scroll_max_first: i32,
+    pub out_scroll_visible: i32,
+    pub out_scroll_dragging: bool,
+    pub out_scroll_drag_off: i32,
     // Dictionary
     pub dict_query: String,
     pub dict_loading: bool,
@@ -1510,7 +1525,83 @@ impl AppState {
     fn set_output_text(&mut self, text: &str) {
         self.output_text = text.to_string();
         Self::set_edit_text(self.hwnd_out, text);
-        unsafe { let _ = InvalidateRect(self.hwnd_out, None, true); }
+        unsafe {
+            let _ = InvalidateRect(self.hwnd_out, None, true);
+            if !self.hwnd.0.is_null() {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+        }
+    }
+
+    // ---- Output box hover scrollbar -------------------------------------
+    // The output EDIT stays read-only and unfocusable. Its vertical scroll is
+    // driven by wheel / the thin overlay bar painted inside the card gutter to
+    // the right of the control, so text never overlaps the indicator.
+    pub unsafe fn output_scroll_metrics(&self) -> (i32, i32, i32) {
+        if self.hwnd_out.0.is_null() { return (0, 0, 0); }
+        let total = SendMessageW(self.hwnd_out, EM_GETLINECOUNT, WPARAM(0), LPARAM(0)).0 as i32;
+        if total <= 1 { return (total, 1, 0); }
+        let ci0 = SendMessageW(self.hwnd_out, EM_LINEINDEX, WPARAM(0), LPARAM(0)).0 as isize;
+        let ci1 = SendMessageW(self.hwnd_out, EM_LINEINDEX, WPARAM(1), LPARAM(0)).0 as isize;
+        let y0 = ((SendMessageW(self.hwnd_out, EM_POSFROMCHAR, WPARAM(ci0 as usize), LPARAM(0)).0 >> 16) & 0xFFFF) as i32;
+        let y1 = ((SendMessageW(self.hwnd_out, EM_POSFROMCHAR, WPARAM(ci1 as usize), LPARAM(0)).0 >> 16) & 0xFFFF) as i32;
+        let mut pitch = y1 - y0;
+        if pitch <= 0 { pitch = self.s(30); }
+        let mut fmt = RECT::default();
+        SendMessageW(self.hwnd_out, EM_GETRECT, WPARAM(0), LPARAM(&mut fmt as *mut RECT as isize));
+        let view_h = (fmt.bottom - fmt.top).max(pitch);
+        let visible = (view_h / pitch).max(1).min(total);
+        let first = SendMessageW(self.hwnd_out, EM_GETFIRSTVISIBLELINE, WPARAM(0), LPARAM(0)).0 as i32;
+        let first = first.max(0).min((total - visible).max(0));
+        (total, visible, first)
+    }
+
+    pub unsafe fn scroll_output_to(&mut self, target: i32) -> bool {
+        if self.hwnd_out.0.is_null() { return false; }
+        let (total, visible, first) = self.output_scroll_metrics();
+        let max_first = (total - visible).max(0);
+        let target = target.clamp(0, max_first);
+        if target == first { return false; }
+        SendMessageW(self.hwnd_out, EM_LINESCROLL, WPARAM(0), LPARAM((target - first) as isize));
+        if !self.hwnd.0.is_null() {
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+        true
+    }
+
+    pub unsafe fn scroll_output_by(&mut self, lines: i32) -> bool {
+        if self.hwnd_out.0.is_null() { return false; }
+        let (total, visible, first) = self.output_scroll_metrics();
+        let max_first = (total - visible).max(0);
+        let target = (first + lines).clamp(0, max_first);
+        self.scroll_output_to(target)
+    }
+
+    pub unsafe fn scroll_output_wheel(&mut self, delta: i32) {
+        if delta == 0 { return; }
+        let notches = delta as f32 / 120.0;
+        let mut lines = -(notches * 3.0).round() as i32;
+        if lines == 0 { lines = if delta > 0 { -1 } else { 1 }; }
+        let _ = self.scroll_output_by(lines);
+    }
+
+    pub unsafe fn cursor_in_output_zone(&self, screen_pt: POINT) -> bool {
+        if self.hwnd_out.0.is_null() { return false; }
+        let mut r = RECT::default();
+        if GetWindowRect(self.hwnd_out, &mut r).is_err() { return false; }
+        screen_pt.x >= r.left
+            && screen_pt.x <= r.right + self.s(18)
+            && screen_pt.y >= r.top - self.s(2)
+            && screen_pt.y <= r.bottom + self.s(2)
+    }
+
+    pub unsafe fn update_out_hover(&mut self, on: bool) {
+        if self.out_hover != on {
+            self.out_hover = on;
+            if !self.hwnd.0.is_null() {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+        }
     }
 
     // Input / translation flow
@@ -2805,7 +2896,30 @@ unsafe extern "system" fn edit_subclass_proc(hwnd: HWND, msg: u32, wparam: WPARA
     // a caret. Swallow mouse/focus messages so it behaves like a plain display.
     if is_out {
         match msg {
-            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK_C | WM_RBUTTONDOWN_C | WM_RBUTTONUP | WM_MOUSEMOVE => {
+            WM_MOUSEMOVE => {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+                app.update_out_hover(true);
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE_C => {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let on = app.cursor_in_output_zone(pt);
+                app.update_out_hover(on);
+                return LRESULT(0);
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                app.scroll_output_wheel(delta);
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK_C | WM_RBUTTONDOWN_C | WM_RBUTTONUP => {
                 return LRESULT(0);
             }
             WM_SETCURSOR_C => return LRESULT(1),
@@ -2814,6 +2928,27 @@ unsafe extern "system" fn edit_subclass_proc(hwnd: HWND, msg: u32, wparam: WPARA
                 return LRESULT(0);
             }
             _ => {}
+        }
+    }
+    if is_src {
+        if msg == WM_MOUSEMOVE {
+            let mut p = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let _ = ClientToScreen(hwnd, &mut p);
+            let on = app.cursor_in_output_zone(p);
+            app.update_out_hover(on);
+        } else if msg == WM_MOUSEWHEEL {
+            let p = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            if app.cursor_in_output_zone(p) {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                app.scroll_output_wheel(delta);
+                return LRESULT(0);
+            }
         }
     }
     // Standard edit shortcuts: Win32 EDIT does not implement Ctrl+A and its
@@ -3034,6 +3169,21 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_INDEX_RESULT => { app.on_index_result(); LRESULT(0) }
         WM_POLL_CAPTURE => { app.poll_capture(); LRESULT(0) }
         WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if app.out_scroll_dragging {
+                let track = app.out_scroll_track;
+                let thumb = app.out_scroll_thumb;
+                let track_h = (track.bottom - track.top).max(1);
+                let th = (thumb.bottom - thumb.top).max(1);
+                let max_top = (track_h - th).max(0);
+                if max_top > 0 && app.out_scroll_max_first > 0 {
+                    let ny = (y - app.out_scroll_drag_off).clamp(track.top, track.top + max_top);
+                    let target = ((ny - track.top) as i64 * app.out_scroll_max_first as i64 / max_top as i64) as i32;
+                    let _ = app.scroll_output_to(target);
+                }
+                return LRESULT(0);
+            }
             if app.main_dragging {
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
@@ -3047,8 +3197,10 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let _ = SetWindowPos(hwnd, HWND_TOP, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                 return LRESULT(0);
             }
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut sp = POINT { x, y };
+            let _ = ClientToScreen(hwnd, &mut sp);
+            let on = app.cursor_in_output_zone(sp);
+            app.update_out_hover(on);
             let hit = AppState::hit_at(&app.main_hits, POINT { x, y });
             if hit != app.hover {
                 app.hover = hit;
@@ -3057,9 +3209,30 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            if app.popup.visible && !app.popup.pinned { app.hide_popup(); }
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            // Output scrollbar overlay lives in the card gutter to the right of
+            // the read-only output EDIT; let the user drag its thumb or click
+            // the track without touching the EDIT itself.
+            if app.out_hover && app.out_scroll_max_first > 0 {
+                let thumb = app.out_scroll_thumb;
+                let track = app.out_scroll_track;
+                let in_thumb = thumb.right > thumb.left && x >= thumb.left && x < thumb.right && y >= thumb.top && y < thumb.bottom;
+                let in_track = track.right > track.left && x >= track.left && x < track.right && y >= track.top && y < track.bottom;
+                if in_thumb {
+                    app.out_scroll_dragging = true;
+                    app.out_scroll_drag_off = y - thumb.top;
+                    SetCapture(hwnd);
+                    return LRESULT(0);
+                }
+                if in_track {
+                    let page = app.out_scroll_visible.max(1);
+                    let dir = if y < thumb.top { -page } else { page };
+                    let _ = app.scroll_output_by(dir);
+                    return LRESULT(0);
+                }
+            }
+            if app.popup.visible && !app.popup.pinned { app.hide_popup(); }
             let hits = app.main_hits.clone();
             if let Some(act) = AppState::hit_at(&hits, POINT { x, y }) {
                 app.perform_action(act);
@@ -3078,6 +3251,12 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if app.out_scroll_dragging {
+                app.out_scroll_dragging = false;
+                let _ = ReleaseCapture();
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
             if app.main_dragging {
                 app.main_dragging = false;
                 let _ = ReleaseCapture();
@@ -3086,10 +3265,19 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
         0x0215 => {
             app.main_dragging = false;
+            app.out_scroll_dragging = false;
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let sp = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            if app.cursor_in_output_zone(sp) {
+                app.scroll_output_wheel(delta);
+                return LRESULT(0);
+            }
             if app.source_text.trim().is_empty() {
                 let max_scroll = (app.hist_content_h - app.hist_view_h).max(0);
                 app.hist_scroll = (app.hist_scroll - delta / 120 * app.s(52)).clamp(0, max_scroll);
@@ -3585,6 +3773,13 @@ fn main() {
         copy_popup_reset: false,
         tts_loading: None,
         tts_spin: 0,
+        out_hover: false,
+        out_scroll_track: RECT::default(),
+        out_scroll_thumb: RECT::default(),
+        out_scroll_max_first: 0,
+        out_scroll_visible: 0,
+        out_scroll_dragging: false,
+        out_scroll_drag_off: 0,
         dict_query: String::new(),
         dict_loading: false,
         dict_result: None,
