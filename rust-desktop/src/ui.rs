@@ -167,6 +167,16 @@ unsafe fn speaker_icon(hdc: HDC, x: i32, y: i32, size: i32, color: COLORREF) {
     }
 }
 
+unsafe fn spinner_icon(hdc: HDC, cx: i32, cy: i32, size: i32, angle: i32, color: COLORREF) {
+    if let Some(g) = gp_graphics(hdc) {
+        let r = (size / 2).max(2);
+        let rc = RECT { left: cx - r, top: cy - r, right: cx + r, bottom: cy + r };
+        gp_arc_stroke(Some(g), rc, 0.0, 360.0, C_BORDER_STRONG, 2.0);
+        gp_arc_stroke(Some(g), rc, angle as f32, 250.0, color, 2.4);
+        gp_release(Some(g));
+    }
+}
+
 unsafe fn pin_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: COLORREF) {
     let g = gp_graphics(hdc);
     let sc = size as f32 / 18.0;
@@ -465,7 +475,11 @@ impl AppState {
         let sp1 = RECT { left: card.left + s(26), top: bottom_y, right: card.left + s(26) + s(38), bottom: bottom_y + s(38) };
         let hov1 = is_hover(self, &Action::SpeakSource);
         gp_ellipse_fill(g, sp1, if hov1 { C_SOFT_HOVER } else { C_SOFT });
-        speaker_icon(hdc, sp1.left + s(9), sp1.top + s(9), s(20), C_TITLE);
+        if self.tts_loading == Some(TTS_MAIN_SOURCE) {
+            spinner_icon(hdc, (sp1.left + sp1.right) / 2, (sp1.top + sp1.bottom) / 2, s(18), self.tts_spin, C_ACCENT);
+        } else {
+            speaker_icon(hdc, sp1.left + s(9), sp1.top + s(9), s(20), C_TITLE);
+        }
         self.main_hits.push((sp1, Action::SpeakSource));
 
         // Clear button
@@ -488,7 +502,11 @@ impl AppState {
         let hov2 = is_hover(self, &Action::SpeakOutput);
         gp_ellipse_fill(g, sp2, if hov2 { C_SOFT_HOVER } else { C_SOFT });
         let out_color = if self.output_text.trim().is_empty() || self.translating { C_COUNTER } else { C_TITLE };
-        speaker_icon(hdc, sp2.left + s(9), sp2.top + s(9), s(20), out_color);
+        if self.tts_loading == Some(TTS_MAIN_OUTPUT) {
+            spinner_icon(hdc, (sp2.left + sp2.right) / 2, (sp2.top + sp2.bottom) / 2, s(18), self.tts_spin, C_ACCENT);
+        } else {
+            speaker_icon(hdc, sp2.left + s(9), sp2.top + s(9), s(20), out_color);
+        }
         self.main_hits.push((sp2, Action::SpeakOutput));
         let copy_label = if self.copy_main_reset { "已复制 ✓" } else { "复制" };
         let copy_w = (measure(hdc, copy_label, self.fonts.body15) + s(44)).max(s(84));
@@ -804,7 +822,11 @@ impl AppState {
         let btn = lay.speak_btn_rc;
         let hov = is_hover(self, &Action::PopupSpeakSource);
         gp_round_rect(g, btn, s(19), Some(if hov { C_SOFT_HOVER } else { C_SOFT }), Some(C_BORDER_STRONG), s(1) as f32);
-        speaker_icon(hdc, btn.left + s(14), btn.top + (btn.bottom - btn.top - s(17)) / 2, s(17), C_TITLE);
+        if self.tts_loading == Some(TTS_POPUP_SOURCE) {
+            spinner_icon(hdc, btn.left + s(14) + s(8), (btn.top + btn.bottom) / 2, s(16), self.tts_spin, C_ACCENT);
+        } else {
+            speaker_icon(hdc, btn.left + s(14), btn.top + (btn.bottom - btn.top - s(17)) / 2, s(17), C_TITLE);
+        }
         draw_text(hdc, "朗读", RECT { left: btn.left + s(14) + s(17) + s(6), top: btn.top, right: btn.right - s(8), bottom: btn.bottom }, C_TITLE, self.fonts.body14, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         self.popup_hits.push((btn, Action::PopupSpeakSource));
 
@@ -832,7 +854,11 @@ impl AppState {
         let speak_t_rc = RECT { left: copy_rc.left - s(8) - sw, top: ay, right: copy_rc.left - s(8), bottom: ay + lay.action_row_h };
         let hovt = is_hover(self, &Action::PopupSpeakTarget);
         gp_round_rect(g, speak_t_rc, s(19), Some(if hovt { C_SOFT_HOVER } else { C_SOFT }), Some(C_BORDER_STRONG), s(1) as f32);
-        speaker_icon(hdc, speak_t_rc.left + s(14), ay + (lay.action_row_h - s(17)) / 2, s(17), C_TITLE);
+        if self.tts_loading == Some(TTS_POPUP_TARGET) {
+            spinner_icon(hdc, speak_t_rc.left + s(14) + s(8), ay + lay.action_row_h / 2, s(16), self.tts_spin, C_ACCENT);
+        } else {
+            speaker_icon(hdc, speak_t_rc.left + s(14), ay + (lay.action_row_h - s(17)) / 2, s(17), C_TITLE);
+        }
         draw_text(hdc, speak_t_label, RECT { left: speak_t_rc.left + s(14) + s(17) + s(6), top: ay, right: speak_t_rc.right - s(8), bottom: ay + lay.action_row_h }, C_TITLE, self.fonts.body14, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         self.popup_hits.push((speak_t_rc, Action::PopupSpeakTarget));
 

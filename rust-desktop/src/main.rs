@@ -26,7 +26,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DeleteDC, DeleteObject, EndPaint, GetDC, ReleaseDC,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DeleteDC, DeleteObject, EndPaint, GetDC, ReleaseDC, FillRect,
     GetTextExtentPoint32W, InvalidateRect, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn,
     UpdateWindow, SelectObject, HBRUSH, HDC, HFONT, HBITMAP, HGDIOBJ, CLIP_DEFAULT_PRECIS,
     CLEARTYPE_QUALITY, FF_SWISS, OUT_DEFAULT_PRECIS, PAINTSTRUCT, OPAQUE, TRANSPARENT,
@@ -99,6 +99,7 @@ const DT_END_ELLIPSIS: u32 = 0x8000;
 const DT_NOPREFIX: u32 = 0x0800;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
 const EM_SETMARGINS: u32 = 0x00D3;
+const EM_SETRECT: u32 = 0x00B3;
 const EC_LEFTMARGIN: u32 = 0x0001;
 const EC_RIGHTMARGIN: u32 = 0x0002;
 const CF_UNICODETEXT: u32 = 13;
@@ -120,6 +121,15 @@ const TIMER_POLL: usize = 3;
 const TIMER_DICT: usize = 4;
 const TIMER_COPY: usize = 5;
 const TIMER_HISTORY: usize = 6;
+const TIMER_TTS: usize = 7;
+const TTS_MAIN_SOURCE: u8 = 1;
+const TTS_MAIN_OUTPUT: u8 = 2;
+const TTS_POPUP_SOURCE: u8 = 3;
+const TTS_POPUP_TARGET: u8 = 4;
+const WM_LBUTTONDBLCLK_C: u32 = 0x0203;
+const WM_RBUTTONDOWN_C: u32 = 0x0204;
+const WM_RBUTTONUP_C: u32 = 0x0205;
+const WM_SETCURSOR_C: u32 = 0x0020;
 const IDC_SRC: i32 = 1001;
 const IDC_OUT: i32 = 1002;
 const IDC_DL_SEARCH: i32 = 1003;
@@ -295,6 +305,7 @@ struct DictRes {
 struct TtsReq {
     text: String,
     lang: String,
+    target: u8,
 }
 struct CaptureResult {
     seq_changed: bool,
@@ -397,6 +408,8 @@ pub struct AppState {
     pub popup_req_id: u64,
     pub copy_main_reset: bool,
     pub copy_popup_reset: bool,
+    pub tts_loading: Option<u8>,
+    pub tts_spin: i32,
     // Dictionary
     pub dict_query: String,
     pub dict_loading: bool,
@@ -463,6 +476,7 @@ pub struct AppState {
     pub dict_tx: Sender<DictReq>,
     pub dict_rx: Receiver<DictRes>,
     pub tts_tx: Sender<TtsReq>,
+    pub tts_done_rx: Receiver<u8>,
     pub pkg_rx: Receiver<PkgResult>,
     pub idx_rx: Receiver<IndexResult>,
     pub pkg_tx2: Sender<PkgResult>,
@@ -702,7 +716,7 @@ fn tts_cache_path() -> PathBuf {
     env::temp_dir().join("argos_rust_tts.wav")
 }
 
-fn spawn_tts_worker() -> Sender<TtsReq> {
+fn spawn_tts_worker(done_tx: Sender<u8>) -> Sender<TtsReq> {
     let (tx, rx) = mpsc::channel::<TtsReq>();
     thread::spawn(move || {
         while let Ok(req) = rx.recv() {
@@ -722,6 +736,7 @@ fn spawn_tts_worker() -> Sender<TtsReq> {
                     let _ = PlaySoundW(w.as_ptr(), 0, 0x0001 | 0x0002 | 0x00020000);
                 }
             }
+            let _ = done_tx.send(req.target);
         }
     });
     tx
@@ -1891,6 +1906,21 @@ impl AppState {
     }
 
     // Actions
+    fn start_tts(&mut self, target: u8, text: String, lang: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() || self.tts_loading.is_some() { return; }
+        self.tts_loading = Some(target);
+        self.tts_spin = 0;
+        let _ = self.tts_tx.send(TtsReq { text, lang, target });
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_TTS, 80, None);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, None, false);
+            if !self.hwnd_popup.0.is_null() && IsWindowVisible(self.hwnd_popup).as_bool() {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd_popup, None, false);
+            }
+        }
+    }
+
     pub fn perform_action(&mut self, act: Action) {
         match act {
             Action::Minimize => unsafe { let _ = ShowWindow(self.hwnd, SW_MINIMIZE); },
@@ -1944,7 +1974,7 @@ impl AppState {
                 let text = self.get_source_text().trim().to_string();
                 if !text.is_empty() {
                     let lang = self.source_lang.clone();
-                    let _ = self.tts_tx.send(TtsReq { text, lang });
+                    self.start_tts(TTS_MAIN_SOURCE, text, lang);
                 }
             }
             Action::ClearInput => self.clear_input(),
@@ -1952,7 +1982,7 @@ impl AppState {
                 let text = self.output_text.trim().to_string();
                 if !text.is_empty() && !self.translating && text != "翻译中…" {
                     let lang = self.target_lang.clone();
-                    let _ = self.tts_tx.send(TtsReq { text, lang });
+                    self.start_tts(TTS_MAIN_OUTPUT, text, lang);
                 }
             }
             Action::CopyOutput => {
@@ -2012,14 +2042,14 @@ impl AppState {
                 let t = self.popup.query.trim().to_string();
                 if !t.is_empty() {
                     let lang = self.popup.from.clone();
-                    let _ = self.tts_tx.send(TtsReq { text: t, lang });
+                    self.start_tts(TTS_POPUP_SOURCE, t, lang);
                 }
             }
             Action::PopupSpeakTarget => {
                 let t = self.popup.translation.trim().to_string();
                 if !t.is_empty() {
                     let lang = self.popup.to.clone();
-                    let _ = self.tts_tx.send(TtsReq { text: t, lang });
+                    self.start_tts(TTS_POPUP_TARGET, t, lang);
                 }
             }
             Action::PopupCopy => {
@@ -2173,11 +2203,15 @@ impl AppState {
         if self.hwnd_lang_search.0.is_null() { return; }
         unsafe {
             let x = self.s(18);
-            let y = self.s(58);
+            // Keep the single-line EDIT shorter than the painted backdrop and
+            // vertically centered inside it: Win32 draws single-line EDIT text
+            // near its top edge, which otherwise leaves the caret visibly high.
+            // EDIT 内部默认在顶部留白，因此比绘制底框多下移 2px，文字/光标才与底框中线对齐
+            let y = self.s(58) + self.s(10);
             let w = self.s(464);
-            let h = self.s(40);
+            let h = self.s(24);
             let _ = MoveWindow(self.hwnd_lang_search, x, y, w, h, true);
-            let rgn = windows::Win32::Graphics::Gdi::CreateRoundRectRgn(0, 0, w + 1, h + 1, self.s(22), self.s(22));
+            let rgn = windows::Win32::Graphics::Gdi::CreateRoundRectRgn(0, 0, w + 1, h + 1, self.s(12), self.s(12));
             let _ = SetWindowRgn(self.hwnd_lang_search, rgn, true);
         }
     }
@@ -2190,10 +2224,14 @@ impl AppState {
             let y = self.s(97);
             let w = rc.right - self.s(28) - self.s(28) - self.s(180) - self.s(12);
             let h = self.s(42);
-            let _ = MoveWindow(self.hwnd_dl_search, x + self.s(2), y + self.s(2), w.max(50) - self.s(4), h - self.s(4), true);
+            // Shrink the EDIT height and center it within the painted 42px box
+            // so caret and placeholder share the same vertical center.
+            let edit_h = self.s(24);
+            let edit_y = y + (h - edit_h) / 2;
             let rw = w.max(50) - self.s(4);
-            let rh = h - self.s(4);
-            let rgn = windows::Win32::Graphics::Gdi::CreateRoundRectRgn(0, 0, rw + 1, rh + 1, self.s(18), self.s(18));
+            let _ = MoveWindow(self.hwnd_dl_search, x + self.s(2), edit_y, rw, edit_h, true);
+            let rh = edit_h;
+            let rgn = windows::Win32::Graphics::Gdi::CreateRoundRectRgn(0, 0, rw + 1, rh + 1, self.s(12), self.s(12));
             let _ = SetWindowRgn(self.hwnd_dl_search, rgn, true);
         }
     }
@@ -2729,6 +2767,21 @@ unsafe extern "system" fn edit_subclass_proc(hwnd: HWND, msg: u32, wparam: WPARA
     let is_out = hwnd == app.hwnd_out;
     let is_lang_search = hwnd == app.hwnd_lang_search;
     let orig = if is_src { app.src_orig } else if is_out { app.out_orig } else if is_lang_search { app.lang_search_orig } else { app.dl_search_orig };
+    // The output box is read-only and should not react to mouse clicks or show
+    // a caret. Swallow mouse/focus messages so it behaves like a plain display.
+    if is_out {
+        match msg {
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK_C | WM_RBUTTONDOWN_C | WM_RBUTTONUP | WM_MOUSEMOVE => {
+                return LRESULT(0);
+            }
+            WM_SETCURSOR_C => return LRESULT(1),
+            WM_SETFOCUS => {
+                let _ = SetFocus(app.hwnd);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
     // Standard edit shortcuts: Win32 EDIT does not implement Ctrl+A and its
     // built-in Ctrl+Z handling is unreliable in multiline controls.
     let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
@@ -2766,6 +2819,20 @@ unsafe extern "system" fn edit_subclass_proc(hwnd: HWND, msg: u32, wparam: WPARA
     if msg == 0x0102 && ctrl && (wparam.0 as u32) < 0x20 { // swallow control WM_CHAR
         return LRESULT(0);
     }
+    // When the edit is empty and focused, first erase the entire client area
+    // before the native EDIT paints its caret. This removes every pixel of the
+    // unfocused placeholder instead of letting the caret repaint only part of
+    // the old text and leave a clipped fragment behind.
+    if msg == WM_PAINT && GetWindowTextLengthW(hwnd) == 0 && GetFocus() == hwnd {
+        let hdc = GetDC(hwnd);
+        if !hdc.0.is_null() {
+            let mut cr = RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut cr);
+            let brush = if is_lang_search { app.brushes.soft } else { app.brushes.card };
+            let _ = FillRect(hdc, &cr, brush);
+            let _ = ReleaseDC(hwnd, hdc);
+        }
+    }
     let result = CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(orig), hwnd, msg, wparam, lparam);
     if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
         // Repaint the placeholder immediately when focus enters/leaves: show it
@@ -2775,13 +2842,13 @@ unsafe extern "system" fn edit_subclass_proc(hwnd: HWND, msg: u32, wparam: WPARA
     if msg == WM_PAINT && GetWindowTextLengthW(hwnd) == 0 && GetFocus() != hwnd {
         let hdc = GetDC(hwnd);
         if !hdc.0.is_null() {
+            let mut cr = RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut cr);
             let (ph, font, mut rc) = if is_src || is_out {
                 let text = if is_src { "请输入您要翻译的文字或网址" } else { "译文将显示在这里…" };
-                (text, app.fonts.body20, RECT { left: app.s(4), top: app.s(6), right: app.s(520), bottom: app.s(46) })
+                (text, app.fonts.body20, RECT { left: app.s(4), top: app.s(6), right: cr.right - app.s(4), bottom: cr.bottom })
             } else {
                 let text = if is_lang_search { "搜索语言" } else { "搜索语言包，例如：日语、法语、英语…" };
-                let mut cr = RECT::default();
-                let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut cr);
                 (text, app.fonts.body15, RECT { left: app.s(14), top: 0, right: cr.right - app.s(8), bottom: cr.bottom })
             };
             let old = SelectObject(hdc, HGDIOBJ(font.0));
@@ -2907,6 +2974,21 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
                     }
                 }
+            } else if id == TIMER_TTS {
+                while let Ok(done_target) = app.tts_done_rx.try_recv() {
+                    if app.tts_loading == Some(done_target) {
+                        app.tts_loading = None;
+                    }
+                }
+                if app.tts_loading.is_some() {
+                    app.tts_spin = (app.tts_spin + 30) % 360;
+                } else {
+                    let _ = KillTimer(hwnd, TIMER_TTS);
+                }
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+                if !app.hwnd_popup.0.is_null() && unsafe { IsWindowVisible(app.hwnd_popup).as_bool() } {
+                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(app.hwnd_popup, None, false);
+                }
             }
             LRESULT(0)
         }
@@ -2990,6 +3072,7 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let _ = KillTimer(hwnd, TIMER_PRESS);
             let _ = KillTimer(hwnd, TIMER_DICT);
             let _ = KillTimer(hwnd, TIMER_POLL);
+            let _ = KillTimer(hwnd, TIMER_TTS);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -3117,6 +3200,13 @@ unsafe fn proc_lang(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut cr = RECT::default();
+            let _ = GetClientRect(hwnd, &mut cr);
+            let w = cr.right.max(app.s(500));
+            if x >= app.s(18) && x < w - app.s(18) && y >= app.s(58) && y < app.s(98) {
+                let _ = SetFocus(app.hwnd_lang_search);
+                return LRESULT(0);
+            }
             let hits = app.lang_hits.clone();
             if let Some(act) = AppState::hit_at(&hits, POINT { x, y }) {
                 app.perform_action(act);
@@ -3188,6 +3278,17 @@ unsafe fn proc_aux(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if kind == 2 {
+                // Make the full painted search box (including the vertical
+                // padding around the shorter EDIT) clickable.
+                let mut cr = RECT::default();
+                let _ = GetClientRect(hwnd, &mut cr);
+                let sw = cr.right - app.s(28) - app.s(28) - app.s(180) - app.s(12);
+                if x >= app.s(28) && x < app.s(28) + sw && y >= app.s(97) && y < app.s(97) + app.s(42) {
+                    let _ = SetFocus(app.hwnd_dl_search);
+                    return LRESULT(0);
+                }
+            }
             let pt = POINT { x, y };
             let hits = match kind { 0 => app.settings_hits.clone(), 1 => app.manage_hits.clone(), _ => app.download_hits.clone() };
             if let Some(act) = AppState::hit_at(&hits, pt) {
@@ -3294,6 +3395,11 @@ impl AppState {
         let h = s(210);
         let _ = MoveWindow(self.hwnd_src, left, top, col_r, h, true);
         let _ = MoveWindow(self.hwnd_out, right, top, col_r, h, true);
+        // Give multiline EDIT controls the same top inset as the custom
+        // placeholder so the caret and typed text line up with it vertically.
+        let fmt_rc = RECT { left: 0, top: s(6), right: col_r, bottom: h };
+        let _ = SendMessageW(self.hwnd_src, EM_SETRECT, WPARAM(0), LPARAM(&fmt_rc as *const RECT as isize));
+        let _ = SendMessageW(self.hwnd_out, EM_SETRECT, WPARAM(0), LPARAM(&fmt_rc as *const RECT as isize));
     }
 
     pub fn get_popup_query_text(&self) -> String { self.popup.query.clone() }
@@ -3361,7 +3467,7 @@ fn main() {
             logo30: make_font(s(30), 700, false, "Microsoft YaHei UI"),
             page25: make_font(s(25), 700, false, "Microsoft YaHei UI"),
             card17: make_font(s(17), 600, false, "Microsoft YaHei UI"),
-            body20: make_font(s(20), 400, false, "Microsoft YaHei UI"),
+            body20: make_font(s(22), 400, false, "Microsoft YaHei UI"),
             body16: make_font(s(16), 400, false, "Microsoft YaHei UI"),
             body15: make_font(s(15), 400, false, "Microsoft YaHei UI"),
             body15s: make_font(s(15), 600, false, "Microsoft YaHei UI"),
@@ -3381,7 +3487,8 @@ fn main() {
     let (dict_res_tx, dict_res_rx) = mpsc::channel::<DictRes>();
     let (pkg_tx, pkg_rx) = mpsc::channel::<PkgResult>();
     let (idx_tx, idx_rx) = mpsc::channel::<IndexResult>();
-    let tts_tx = spawn_tts_worker();
+    let (tts_done_tx, tts_done_rx) = mpsc::channel::<u8>();
+    let tts_tx = spawn_tts_worker(tts_done_tx);
 
     register_window_class(hinst, "ArgosRustMain", brushes.bg, icon);
     register_window_class(hinst, "ArgosRustPopup", brushes.card, icon);
@@ -3418,6 +3525,8 @@ fn main() {
         popup_req_id: 0,
         copy_main_reset: false,
         copy_popup_reset: false,
+        tts_loading: None,
+        tts_spin: 0,
         dict_query: String::new(),
         dict_loading: false,
         dict_result: None,
@@ -3480,6 +3589,7 @@ fn main() {
         dict_tx,
         dict_rx: dict_res_rx,
         tts_tx,
+        tts_done_rx,
         pkg_rx,
         idx_rx,
         pkg_tx2: pkg_tx.clone(),
