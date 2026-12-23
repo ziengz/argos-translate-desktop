@@ -424,18 +424,20 @@ impl AppState {
         self.main_src_pill_rc = src_rc;
         self.main_hits.push((src_rc, Action::LangSource));
 
+        // Swap button sits in the middle between source and target pills
+        let gap = s(10);
+        let swap_rc = RECT { left: src_rc.right + gap, top: row_y + s(1), right: src_rc.right + gap + s(38), bottom: row_y + s(39) };
+
         // Target pill
         let tgt_text = format!("{} ▾", self.lang_name(&self.target_lang));
         let tgt_w = (measure(hdc, &tgt_text, self.fonts.body16) + s(44)).max(s(96));
-        let tgt_rc = RECT { left: src_rc.right + s(12), top: row_y, right: src_rc.right + s(12) + tgt_w, bottom: row_y + lang_h };
+        let tgt_rc = RECT { left: swap_rc.right + gap, top: row_y, right: swap_rc.right + gap + tgt_w, bottom: row_y + lang_h };
         let tgt_hover = is_hover(self, &Action::LangTarget);
         gp_round_rect(g, tgt_rc, s(20), Some(if tgt_hover { C_SOFT_HOVER } else { C_SOFT }), Some(C_BORDER_STRONG), s(1) as f32);
         draw_text(hdc, &tgt_text, tgt_rc, C_TITLE, self.fonts.body16, DT_CENTER_ALIGN | DT_VCENTER | DT_SINGLELINE);
         self.main_tgt_pill_rc = tgt_rc;
         self.main_hits.push((tgt_rc, Action::LangTarget));
 
-        // Swap button
-        let swap_rc = RECT { left: tgt_rc.right + s(14), top: row_y + s(1), right: tgt_rc.right + s(14) + s(38), bottom: row_y + s(39) };
         if is_hover(self, &Action::SwapLang) {
             gp_ellipse_fill(g, swap_rc, C_SOFT_HOVER);
         } else {

@@ -97,7 +97,7 @@ const DT_SINGLELINE: u32 = 0x0020;
 const DT_END_ELLIPSIS: u32 = 0x8000;
 const DT_NOPREFIX: u32 = 0x0800;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
-const EM_SETMARGINS: u32 = 0x00D5;
+const EM_SETMARGINS: u32 = 0x00D3;
 const EC_LEFTMARGIN: u32 = 0x0001;
 const EC_RIGHTMARGIN: u32 = 0x0002;
 const EM_SETCUEBANNER: u32 = 0x1501;
@@ -119,6 +119,7 @@ const TIMER_PRESS: usize = 2;
 const TIMER_POLL: usize = 3;
 const TIMER_DICT: usize = 4;
 const TIMER_COPY: usize = 5;
+const TIMER_HISTORY: usize = 6;
 const IDC_SRC: i32 = 1001;
 const IDC_OUT: i32 = 1002;
 const IDC_DL_SEARCH: i32 = 1003;
@@ -199,6 +200,13 @@ struct HistoryEntry {
     to_code: String,
     #[serde(default)]
     time: String,
+}
+
+#[derive(Clone, Default)]
+pub struct EditHistory {
+    pub undo: Vec<String>,
+    pub redo: Vec<String>,
+    pub last: String,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -397,6 +405,10 @@ pub struct AppState {
     pub dict_content_h: i32,
     // History
     pub history: Vec<HistoryEntry>,
+    pub pending_history: Option<(String, String, String, String)>,
+    pub live_history: Option<(String, String, String)>,
+    pub edit_hist: [EditHistory; 3],
+    pub undo_applying: bool,
     pub hist_scroll: i32,
     pub hist_content_h: i32,
     pub hist_view_h: i32,
@@ -1414,10 +1426,56 @@ impl AppState {
             let _ = SetWindowTextW(h, ptr_from_wide(&w));
         }
     }
+    pub fn track_edit_text(&mut self, which: usize, cur: String) {
+        if self.undo_applying || which > 2 { return; }
+        let eh = &mut self.edit_hist[which];
+        if eh.last == cur { return; }
+        let prev = std::mem::replace(&mut eh.last, cur);
+        eh.undo.push(prev);
+        if eh.undo.len() > 200 { eh.undo.remove(0); }
+        eh.redo.clear();
+    }
+    pub unsafe fn apply_edit_undo_redo(&mut self, which: usize, redo: bool) {
+        if which > 2 { return; }
+        let target = {
+            let eh = &mut self.edit_hist[which];
+            if redo {
+                if let Some(next) = eh.redo.pop() {
+                    let cur = std::mem::replace(&mut eh.last, next.clone());
+                    eh.undo.push(cur);
+                    Some(next)
+                } else { None }
+            } else if let Some(prev) = eh.undo.pop() {
+                let cur = std::mem::replace(&mut eh.last, prev.clone());
+                eh.redo.push(cur);
+                Some(prev)
+            } else { None }
+        };
+        let Some(text) = target else { return; };
+        let h = match which { 0 => self.hwnd_src, 1 => self.hwnd_lang_search, _ => self.hwnd_dl_search };
+        if h.0.is_null() { return; }
+        self.undo_applying = true;
+        Self::set_edit_text(h, &text);
+        // Move caret to the end of restored text.
+        SendMessageW(h, 0x00B1, WPARAM(usize::MAX), LPARAM(-1));
+        match which {
+            0 => self.on_source_changed(),
+            1 => self.on_lang_query_changed(),
+            _ => self.on_dl_query_changed(),
+        }
+        self.undo_applying = false;
+        let _ = InvalidateRect(h, None, true);
+    }
     pub fn set_source_text(&mut self, text: &str) {
         if self.source_text == text && self.get_source_text() == text { return; }
+        // Programmatic replacement (history click, dictionary word, clear):
+        // do not treat it as live typing history.
+        self.pending_history = None;
+        self.live_history = None;
+        unsafe { let _ = KillTimer(self.hwnd, TIMER_HISTORY); }
         Self::set_edit_text(self.hwnd_src, text);
         self.source_text = text.to_string();
+        self.track_edit_text(0, self.get_source_text());
         self.on_source_changed();
     }
     fn set_output_text(&mut self, text: &str) {
@@ -1429,11 +1487,32 @@ impl AppState {
     // Input / translation flow
     pub fn on_source_changed(&mut self) {
         let mut text = self.get_source_text();
+        let prev_text = self.source_text.clone();
         if text.chars().count() > 5000 {
             text = text.chars().take(5000).collect();
             Self::set_edit_text(self.hwnd_src, &text);
         }
         self.source_text = text.clone();
+        if text != prev_text {
+            self.pending_history = None;
+            unsafe { let _ = KillTimer(self.hwnd, TIMER_HISTORY); }
+            if let Some((live_input, live_from, live_to)) = self.live_history.clone() {
+                let prev = live_input.trim();
+                let cur = text.trim();
+                if !cur.is_empty() && cur != prev && (cur.starts_with(prev) || prev.starts_with(cur)) {
+                    // Still typing the same sentence: drop the provisional
+                    // history chip so only the finished text is remembered.
+                    if let Some(pos) = self.history.iter().position(|h| h.input == live_input && h.from_code == live_from && h.to_code == live_to) {
+                        self.history.remove(pos);
+                        self.hist_scroll = 0;
+                        self.save_history();
+                    }
+                    self.live_history = None;
+                } else if cur != prev {
+                    self.live_history = None;
+                }
+            }
+        }
         unsafe { let _ = InvalidateRect(self.hwnd_src, None, true); }
         if self.auto_detect && !text.trim().is_empty() {
             self.apply_auto_languages(&text);
@@ -1568,9 +1647,17 @@ impl AppState {
                 if res.ok {
                     self.set_output_text(&res.text);
                     if !res.text.trim().is_empty() {
-                        self.add_history(&res.req_text, &res.text, &res.from, &res.to);
+                        // Delay committing history until the input stays
+                        // unchanged, so partial typing is not remembered.
+                        self.pending_history = Some((res.req_text.clone(), res.text.clone(), res.from.clone(), res.to.clone()));
+                        unsafe {
+                            let _ = KillTimer(self.hwnd, TIMER_HISTORY);
+                            let _ = SetTimer(self.hwnd, TIMER_HISTORY, 1500, None);
+                        }
                     }
                 } else {
+                    self.pending_history = None;
+                    unsafe { let _ = KillTimer(self.hwnd, TIMER_HISTORY); }
                     let msg = if res.error == "missing_package" {
                         "未安装该语言对的语言包，请点击右上角「语言包管理」安装。".to_string()
                     } else {
@@ -2624,6 +2711,43 @@ unsafe extern "system" fn edit_subclass_proc(hwnd: HWND, msg: u32, wparam: WPARA
     let is_out = hwnd == app.hwnd_out;
     let is_lang_search = hwnd == app.hwnd_lang_search;
     let orig = if is_src { app.src_orig } else if is_out { app.out_orig } else if is_lang_search { app.lang_search_orig } else { app.dl_search_orig };
+    // Standard edit shortcuts: Win32 EDIT does not implement Ctrl+A and its
+    // built-in Ctrl+Z handling is unreliable in multiline controls.
+    let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
+    let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0;
+    let edit_idx = if is_src { 0usize } else if is_lang_search { 1usize } else if hwnd == app.hwnd_dl_search { 2usize } else { 99usize };
+    if msg == 0x0100 && ctrl { // WM_KEYDOWN
+        match wparam.0 as u32 {
+            0x41 => { // Ctrl+A: select all
+                SendMessageW(hwnd, 0x00B1, WPARAM(0), LPARAM(-1));
+                return LRESULT(0);
+            }
+            0x5A if !is_out && edit_idx < 3 => { // Ctrl+Shift+Z / Ctrl+Z
+                app.apply_edit_undo_redo(edit_idx, shift);
+                return LRESULT(0);
+            }
+            0x59 if !is_out && edit_idx < 3 => { // Ctrl+Y: redo
+                app.apply_edit_undo_redo(edit_idx, true);
+                return LRESULT(0);
+            }
+            0x58 if !is_out => { // Ctrl+X: cut
+                SendMessageW(hwnd, 0x0300, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            0x43 => { // Ctrl+C: copy
+                SendMessageW(hwnd, 0x0301, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            0x56 if !is_out => { // Ctrl+V: paste
+                SendMessageW(hwnd, 0x0302, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+    if msg == 0x0102 && ctrl && (wparam.0 as u32) < 0x20 { // swallow control WM_CHAR
+        return LRESULT(0);
+    }
     let result = CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(orig), hwnd, msg, wparam, lparam);
     if msg == WM_PAINT && GetWindowTextLengthW(hwnd) == 0 {
         let hdc = GetDC(hwnd);
@@ -2702,6 +2826,7 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let id = loword(wparam.0);
             let code = hiword(wparam.0 as isize);
             if id == IDC_SRC as u32 && code == EN_CHANGE {
+                app.track_edit_text(0, app.get_source_text());
                 app.on_source_changed();
             } else if id as usize == TRAY_SHOW {
                 app.show_main_window();
@@ -2748,6 +2873,16 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
                 if !app.hwnd_popup.0.is_null() && unsafe { IsWindowVisible(app.hwnd_popup).as_bool() } {
                     let _ = windows::Win32::Graphics::Gdi::InvalidateRect(app.hwnd_popup, None, false);
+                }
+            } else if id == TIMER_HISTORY {
+                let _ = KillTimer(hwnd, TIMER_HISTORY);
+                if let Some((input, output, from, to)) = app.pending_history.take() {
+                    let cur = app.get_source_text();
+                    if !app.translating && cur == input && !output.trim().is_empty() {
+                        app.live_history = Some((input.trim().to_string(), from.clone(), to.clone()));
+                        app.add_history(&input, &output, &from, &to);
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+                    }
                 }
             }
             LRESULT(0)
@@ -2940,6 +3075,7 @@ unsafe fn proc_lang(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let id = loword(wparam.0);
             let code = hiword(wparam.0 as isize);
             if id == IDC_LANG_SEARCH as u32 && code == EN_CHANGE {
+                app.track_edit_text(1, AppState::get_edit_text(app.hwnd_lang_search));
                 app.on_lang_query_changed();
             }
             LRESULT(0)
@@ -3001,6 +3137,7 @@ unsafe fn proc_aux(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let id = loword(wparam.0);
             let code = hiword(wparam.0 as isize);
             if kind == 2 && id == IDC_DL_SEARCH as u32 && code == EN_CHANGE {
+                app.track_edit_text(2, AppState::get_edit_text(app.hwnd_dl_search));
                 app.on_dl_query_changed();
             }
             LRESULT(0)
@@ -3117,7 +3254,7 @@ impl AppState {
             if h.0.is_null() { continue; }
             let _ = SendMessageW(h, windows::Win32::UI::WindowsAndMessaging::WM_SETFONT, WPARAM(self.fonts.body20.0 as usize), LPARAM(1));
             let _ = SendMessageW(h, EM_SETLIMITTEXT, WPARAM(5000), LPARAM(0));
-            let margins = (((self.s(2) & 0xFFFF) as isize) << 16) | (self.s(2) & 0xFFFF) as isize;
+            let margins = (((self.s(4) & 0xFFFF) as isize) << 16) | (self.s(4) & 0xFFFF) as isize;
             let _ = SendMessageW(h, EM_SETMARGINS, WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize), LPARAM(margins));
             let cue = wide(cue_text);
             let _ = SendMessageW(h, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.as_ptr() as isize));
@@ -3266,6 +3403,10 @@ fn main() {
         dict_scroll: 0,
         dict_content_h: 0,
         history: Vec::new(),
+        pending_history: None,
+        live_history: None,
+        edit_hist: [EditHistory::default(), EditHistory::default(), EditHistory::default()],
+        undo_applying: false,
         hist_scroll: 0,
         hist_content_h: 0,
         hist_view_h: 0,
@@ -3432,7 +3573,7 @@ fn main() {
         if !dl_search.0.is_null() {
             state.dl_search_orig = SetWindowLongPtrW(dl_search, GWLP_WNDPROC, edit_subclass_proc as usize as isize);
             let _ = SendMessageW(dl_search, windows::Win32::UI::WindowsAndMessaging::WM_SETFONT, WPARAM(state.fonts.body15.0 as usize), LPARAM(1));
-            let margins = (((state.s(12) & 0xFFFF) as isize) << 16) | (state.s(12) & 0xFFFF) as isize;
+            let margins = (((state.s(14) & 0xFFFF) as isize) << 16) | (state.s(14) & 0xFFFF) as isize;
             let _ = SendMessageW(dl_search, EM_SETMARGINS, WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize), LPARAM(margins));
             let cue = wide("搜索语言包，例如：日语、法语、英语…");
             let _ = SendMessageW(dl_search, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.as_ptr() as isize));
