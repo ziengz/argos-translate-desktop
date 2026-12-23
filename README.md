@@ -8,9 +8,10 @@
 
 仓库同时包含低内存占用的 Rust 原生重写版，界面与功能同 Python 版保持一致，推荐普通用户使用。
 
-- 可执行文件：`ArgosTranslateRust.exe`（约 2.3 MB，需与 `backend/`、`models/piper_voices/` 放在同一目录）
-- 翻译与语音模型仍复用本地 Python 后端 worker 与 Piper 模型；划词监听、窗口、绘制、托盘、剪贴板、词典查询均由 Rust 原生实现
-- 数据路径与 Python 版一致；开机自启注册表值名为 `ArgosTranslateRust`
+- 可执行文件：`ArgosTranslateRust.exe`（约 2.3 MB，需与 `backend/`、`models/piper_voices/`、`python/` 放在同一目录）
+- 完整发布包内置 Python 3.12 便携运行时及后端依赖（`python/`），下载解压后即可直接运行，**不需要源码目录或本机另装 Python**
+- 翻译与语音模型仍复用内置 Python 后端 worker 与 Piper 模型；划词监听、窗口、绘制、托盘、剪贴板、词典查询均由 Rust 原生实现
+- 数据路径与 Python 版一致；翻译语言包保存在用户目录 `%USERPROFILE%\.local\share\argos-translate\packages`，可通过“语言包管理”下载安装；开机自启注册表值名为 `ArgosTranslateRust`
 
 构建（需 Rust 工具链）：
 
@@ -29,7 +30,8 @@ ArgosRustRelease/
 │  ├─ argos_worker.py
 │  ├─ packages_worker.py
 │  └─ tts_worker.py
-└─ models/piper_voices/...
+├─ models/piper_voices/...
+└─ python/                    # Python 3.12 便携运行时 + argostranslate / ctranslate2 / piper-tts 等依赖
 ```
 
 ## 功能特性

@@ -553,18 +553,30 @@ fn find_backend(name: &str) -> Option<PathBuf> {
 fn start_python(script: &str, args: &[String]) -> Option<Child> {
     let py = find_python()?;
     let sc = find_backend(script)?;
+    let ed = exe_dir();
     let mut cmd = Command::new(py);
     cmd.arg(sc);
     for a in args {
         cmd.arg(a);
     }
-    cmd.stdin(Stdio::piped())
+    cmd.current_dir(&ed)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUNBUFFERED", "1")
         .env("PYTHONUTF8", "1")
         .creation_flags(CREATE_NO_WINDOW);
+    // Prefer bundled resources next to the executable so the release package
+    // works without the original source checkout.
+    let voices = ed.join("models").join("piper_voices");
+    if voices.is_dir() {
+        cmd.env("ARGOS_PIPER_VOICES", &voices);
+    }
+    let portable_packages = ed.join("packages");
+    if portable_packages.is_dir() {
+        cmd.env("ARGOS_PACKAGES_DIR", &portable_packages);
+    }
     cmd.spawn().ok()
 }
 

@@ -15,6 +15,7 @@ def voices_dir():
     if env:
         candidates.append(Path(env))
     candidates += [
+        Path(__file__).resolve().parent.parent / "models" / "piper_voices",
         Path(sys.executable).resolve().parent / "models" / "piper_voices",
         Path.cwd() / "models" / "piper_voices",
         Path(r"E:\argos-translate-master\models\piper_voices"),
