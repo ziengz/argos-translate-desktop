@@ -52,7 +52,7 @@ use windows::Win32::UI::Controls::Dialogs::{
     OFN_PATHMUSTEXIST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, MapVirtualKeyW, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus, keybd_event, KEYBD_EVENT_FLAGS,
+    GetAsyncKeyState, GetFocus, MapVirtualKeyW, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus, keybd_event, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, MAP_VIRTUAL_KEY_TYPE,
 };
 use windows::Win32::UI::Input::{
@@ -81,6 +81,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETTEXT, WM_INPUT, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP,
+    WM_SETFOCUS,
     WM_SETICON, WM_SETTEXT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
     WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
     WS_VISIBLE, ICON_BIG, ICON_SMALL, MINMAXINFO, SWP_NOZORDER, WS_CLIPCHILDREN, SYSTEM_METRICS_INDEX, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
@@ -100,7 +101,6 @@ const EM_SETLIMITTEXT: u32 = 0x00C5;
 const EM_SETMARGINS: u32 = 0x00D3;
 const EC_LEFTMARGIN: u32 = 0x0001;
 const EC_RIGHTMARGIN: u32 = 0x0002;
-const EM_SETCUEBANNER: u32 = 0x1501;
 const CF_UNICODETEXT: u32 = 13;
 const RIDEV_INPUTSINK_CONST: u32 = RIDEV_INPUTSINK.0;
 // Raw Input usButtonFlags: BUTTON_5 down=0x0100 up=0x0200.
@@ -1722,6 +1722,11 @@ impl AppState {
                 self.available = res.packages;
                 self.dl_loaded = true;
                 self.dl_error.clear();
+            } else if self.dl_loaded && !self.available.is_empty() {
+                // A manual refresh failed while a valid list is already on
+                // screen: keep showing the existing list instead of replacing
+                // it with the full-page error state.
+                self.dl_error.clear();
             } else {
                 self.dl_error = res.error;
             }
@@ -1754,25 +1759,38 @@ impl AppState {
         let tx = self.idx_tx_clone();
         let hwnd_val = self.hwnd.0 as isize;
         thread::spawn(move || {
-            let url = "https://raw.githubusercontent.com/argosopentech/argospm-index/main/index.json";
+            // Try a CDN mirror first (much more reliable on networks where
+            // raw.githubusercontent.com has certificate/connectivity issues),
+            // then fall back to the GitHub raw URL.
+            let urls = [
+                "https://cdn.jsdelivr.net/gh/argosopentech/argospm-index@main/index.json",
+                "https://raw.githubusercontent.com/argosopentech/argospm-index/main/index.json",
+            ];
             let mut result = IndexResult { ok: false, error: String::new(), packages: Vec::new() };
-            match ureq::get(url).timeout(Duration::from_secs(15)).call() {
-                Ok(resp) => match resp.into_string() {
-                    Ok(text) => {
-                        if let Some(pkgs) = parse_available_index(&text) {
-                            if let Some(dir) = argos_data_dir() {
-                                let _ = fs::create_dir_all(&dir);
-                                let _ = fs::write(dir.join("index.json"), &text);
+            let mut last_err = String::new();
+            for url in urls {
+                match ureq::get(url).timeout(Duration::from_secs(12)).call() {
+                    Ok(resp) => match resp.into_string() {
+                        Ok(text) => {
+                            if let Some(pkgs) = parse_available_index(&text) {
+                                if let Some(dir) = argos_data_dir() {
+                                    let _ = fs::create_dir_all(&dir);
+                                    let _ = fs::write(dir.join("index.json"), &text);
+                                }
+                                result.ok = true;
+                                result.packages = pkgs;
+                                break;
+                            } else {
+                                last_err = "语言包索引格式无效".into();
                             }
-                            result.ok = true;
-                            result.packages = pkgs;
-                        } else {
-                            result.error = "语言包索引格式无效".into();
                         }
-                    }
-                    Err(e) => result.error = format!("读取语言包索引失败：{}", e),
-                },
-                Err(e) => result.error = format!("获取语言包列表失败，请检查网络连接后重试。\n{}", e),
+                        Err(e) => last_err = format!("读取失败：{}", e),
+                    },
+                    Err(e) => last_err = format!("{}", e),
+                }
+            }
+            if !result.ok {
+                result.error = format!("获取语言包列表失败，请检查网络连接后重试。\n{}", last_err);
             }
             let _ = tx.send(result);
             post_msg(HWND(hwnd_val as *mut c_void), WM_INDEX_RESULT);
@@ -2043,7 +2061,7 @@ impl AppState {
                     unsafe { let _ = MessageBoxW(self.hwnd_manage, ptr_from_wide(&bw), ptr_from_wide(&tw), MB_OK | MB_ICONINFORMATION); }
                 }
             }
-            Action::DownloadRefresh => { self.dl_loaded = false; self.fetch_index_async(true); unsafe { if !self.hwnd_download.0.is_null() { let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd_download, None, false); } } }
+            Action::DownloadRefresh => { self.fetch_index_async(true); unsafe { if !self.hwnd_download.0.is_null() { let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd_download, None, false); } } }
             Action::DownloadRetry => { self.fetch_index_async(true); unsafe { if !self.hwnd_download.0.is_null() { let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd_download, None, false); } } }
             Action::DownloadReadme(idx) => {
                 if let Some(pkg) = self.available.get(idx).cloned() {
@@ -2749,7 +2767,12 @@ unsafe extern "system" fn edit_subclass_proc(hwnd: HWND, msg: u32, wparam: WPARA
         return LRESULT(0);
     }
     let result = CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(orig), hwnd, msg, wparam, lparam);
-    if msg == WM_PAINT && GetWindowTextLengthW(hwnd) == 0 {
+    if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
+        // Repaint the placeholder immediately when focus enters/leaves: show it
+        // only while the edit is empty and unfocused (Edge-style search box).
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+    }
+    if msg == WM_PAINT && GetWindowTextLengthW(hwnd) == 0 && GetFocus() != hwnd {
         let hdc = GetDC(hwnd);
         if !hdc.0.is_null() {
             let (ph, font, mut rc) = if is_src || is_out {
@@ -3250,14 +3273,12 @@ impl AppState {
         let out_orig = SetWindowLongPtrW(out, GWLP_WNDPROC, edit_subclass_proc as usize as isize);
         self.src_orig = src_orig;
         self.out_orig = out_orig;
-        for (h, cue_text) in [(src, "请输入您要翻译的文字或网址"), (out, "译文将显示在这里…")] {
+        for h in [src, out] {
             if h.0.is_null() { continue; }
             let _ = SendMessageW(h, windows::Win32::UI::WindowsAndMessaging::WM_SETFONT, WPARAM(self.fonts.body20.0 as usize), LPARAM(1));
             let _ = SendMessageW(h, EM_SETLIMITTEXT, WPARAM(5000), LPARAM(0));
             let margins = (((self.s(4) & 0xFFFF) as isize) << 16) | (self.s(4) & 0xFFFF) as isize;
             let _ = SendMessageW(h, EM_SETMARGINS, WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize), LPARAM(margins));
-            let cue = wide(cue_text);
-            let _ = SendMessageW(h, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.as_ptr() as isize));
         }
         self.layout_children();
     }
@@ -3538,8 +3559,6 @@ fn main() {
             let _ = SendMessageW(h, windows::Win32::UI::WindowsAndMessaging::WM_SETFONT, WPARAM(state.fonts.body15.0 as usize), LPARAM(1));
             let margins = (((state.s(14) & 0xFFFF) as isize) << 16) | (state.s(14) & 0xFFFF) as isize;
             let _ = SendMessageW(h, EM_SETMARGINS, WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize), LPARAM(margins));
-            let cue = wide("搜索语言");
-            let _ = SendMessageW(h, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.as_ptr() as isize));
         }
     }
 
@@ -3575,8 +3594,6 @@ fn main() {
             let _ = SendMessageW(dl_search, windows::Win32::UI::WindowsAndMessaging::WM_SETFONT, WPARAM(state.fonts.body15.0 as usize), LPARAM(1));
             let margins = (((state.s(14) & 0xFFFF) as isize) << 16) | (state.s(14) & 0xFFFF) as isize;
             let _ = SendMessageW(dl_search, EM_SETMARGINS, WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize), LPARAM(margins));
-            let cue = wide("搜索语言包，例如：日语、法语、英语…");
-            let _ = SendMessageW(dl_search, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.as_ptr() as isize));
         }
     }
 
