@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM, HANDLE, HGLOBAL,
+    ERROR_ALREADY_EXISTS, GetLastError,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
@@ -45,7 +46,7 @@ use windows::Win32::System::DataExchange::{
     SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OPENFILENAMEW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
@@ -65,7 +66,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
     GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
     HICON, IsWindowVisible,
     KillTimer, LoadCursorW, LoadImageW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
@@ -114,6 +115,7 @@ const WM_DICT_RESULT: u32 = WM_APP + 2;
 const WM_POLL_CAPTURE: u32 = WM_APP + 3;
 const WM_PKG_RESULT: u32 = WM_APP + 5;
 const WM_INDEX_RESULT: u32 = WM_APP + 6;
+const WM_SHOW_MAIN: u32 = WM_APP + 7;
 const WM_TRAY: u32 = WM_APP + 10;
 const TIMER_DEBOUNCE: usize = 1;
 const TIMER_PRESS: usize = 2;
@@ -2673,6 +2675,26 @@ fn center_window_over(hwnd: HWND, owner: HWND) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Single instance
+// ---------------------------------------------------------------------------
+unsafe fn find_existing_main_window() -> Option<HWND> {
+    let class_name = wide("ArgosRustMain");
+    match FindWindowW(ptr_from_wide(&class_name), PCWSTR::null()) {
+        Ok(h) if !h.0.is_null() => Some(h),
+        _ => None,
+    }
+}
+
+fn wake_existing_main(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = PostMessageW(hwnd, WM_SHOW_MAIN, WPARAM(0), LPARAM(0));
+    }
+}
+
 // Bring a window to the foreground even when the process does not currently
 // own the foreground lock (e.g. invoked from a tray-icon callback). Without
 // attaching to the foreground thread, SetForegroundWindow silently fails and
@@ -2936,6 +2958,7 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
             }
             LRESULT(0)
         }
+        WM_SHOW_MAIN => { app.show_main_window(); LRESULT(0) }
         WM_TIMER => {
             let id = wparam.0;
             if id == TIMER_DEBOUNCE {
@@ -3439,6 +3462,29 @@ fn create_native_window(hinst: HINSTANCE, class: &str, title: &str, client_w: i3
 
 fn main() {
     unsafe { let _ = SetProcessDPIAware(); }
+    // Only one instance may run at a time. A second launch brings the existing
+    // main window back (restoring it from tray/minimize) and exits immediately.
+    let mutex_name = wide("Local\\ArgosTranslateRust_SingleInstance");
+    let single_mutex = unsafe { CreateMutexW(None, BOOL(0), ptr_from_wide(&mutex_name)) };
+    let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if already_running {
+        let mut existing = None;
+        for _ in 0..100 {
+            if let Some(h) = unsafe { find_existing_main_window() } {
+                existing = Some(h);
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(h) = existing { wake_existing_main(h); }
+        return;
+    }
+    let _single_instance_mutex = single_mutex.unwrap_or_default();
+    if let Some(h) = unsafe { find_existing_main_window() } {
+        // Covers an older build already running without the mutex.
+        wake_existing_main(h);
+        return;
+    }
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default() };
     let icon = load_app_icon();
     // Match the Python/PyQt version: fixed pixel layout (main window 1140x920).
