@@ -1102,7 +1102,7 @@ impl AppState {
         let card = RECT { left: s(28), top: s(76), right: w - s(28), bottom: h - s(24) };
         gp_round_rect(g, card, s(16), Some(C_CARD), Some(C_BORDER), s(1) as f32);
 
-        // Checkbox row
+        // Checkbox row: autostart
         let cb = RECT { left: card.left + s(22), top: card.top + s(22), right: card.left + s(44), bottom: card.top + s(44) };
         let act = Action::ToggleAutostart;
         let hov = self.settings_hover.as_ref() == Some(&act);
@@ -1120,10 +1120,57 @@ impl AppState {
         let desc_lines = wrap_lines(hdc, desc, self.fonts.body14, card.right - card.left - s(44));
         draw_wrapped(hdc, &desc_lines, card.left + s(22), cb.bottom + s(12), card.right - card.left - s(44), s(22), C_MUTED, self.fonts.body14);
 
-        // Done button
+        // Divider
+        let div_y = card.top + s(116);
+        gp_line(g, (card.left + s(22)) as f32, div_y as f32, (card.right - s(22)) as f32, div_y as f32, C_BORDER, s(1).max(1) as f32);
+
+        // Hotkey row: selection translation shortcut
+        let row_y = card.top + s(132);
+        draw_text(hdc, "划词翻译快捷键", RECT { left: card.left + s(22), top: row_y, right: card.right - s(240), bottom: row_y + s(40) }, C_TEXT, self.fonts.body16, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        let hk_w = s(196);
+        let hk_rc = RECT { left: card.right - s(22) - hk_w, top: row_y, right: card.right - s(22), bottom: row_y + s(40) };
+        let hov_hk = self.settings_hover.as_ref() == Some(&Action::HotkeyCapture);
+        let hk_label = if self.hotkey_capturing { "请按下组合键…".to_string() } else { self.hotkey_label() };
+        gp_round_rect(
+            g,
+            hk_rc,
+            s(10),
+            Some(if self.hotkey_capturing { C_ACCENT_SOFT } else if hov_hk { C_SOFT_HOVER } else { C_SOFT }),
+            Some(if self.hotkey_capturing { C_ACCENT } else { C_BORDER_STRONG }),
+            s(1) as f32,
+        );
+        draw_text(hdc, &hk_label, hk_rc, if self.hotkey_capturing { C_ACCENT_DARK } else { C_TITLE }, self.fonts.body15s, DT_CENTER_ALIGN | DT_VCENTER | DT_SINGLELINE);
+        self.settings_hits.push((hk_rc, Action::HotkeyCapture));
+
+        let restore_label = "恢复默认";
+        let restore_w = (measure(hdc, restore_label, self.fonts.body14) + s(26)).max(s(78));
+        let restore_rc = RECT { left: hk_rc.left - s(8) - restore_w, top: row_y + s(4), right: hk_rc.left - s(8), bottom: row_y + s(36) };
+        let hov_restore = self.settings_hover.as_ref() == Some(&Action::HotkeyReset);
+        if hov_restore {
+            gp_round_rect(g, restore_rc, s(8), Some(C_SOFT), None, 0.0);
+        }
+        draw_text(hdc, restore_label, restore_rc, C_MUTED, self.fonts.body14, DT_CENTER_ALIGN | DT_VCENTER | DT_SINGLELINE);
+        self.settings_hits.push((restore_rc, Action::HotkeyReset));
+
+        // Done button (compute before hint/error so the error line stays clear)
         let label = "完成";
         let bw = (measure(hdc, label, self.fonts.body15s) + s(44)).max(s(88));
         let brc = RECT { left: card.right - s(22) - bw, top: card.bottom - s(20) - s(40), right: card.right - s(22), bottom: card.bottom - s(20) };
+
+        let hint = if self.hotkey_capturing {
+            "请按下新的组合键（需包含 Ctrl 或 Alt），按 Esc 取消。"
+        } else {
+            "默认 Alt + X，两键相邻、左手操作舒适；点击按钮可自定义，建议避开常用快捷键。"
+        };
+        let hint_y = row_y + s(52);
+        let hint_lines = wrap_lines(hdc, hint, self.fonts.body14, card.right - card.left - s(44));
+        draw_wrapped(hdc, &hint_lines, card.left + s(22), hint_y, card.right - card.left - s(44), s(22), C_MUTED, self.fonts.body14);
+        if !self.hotkey_error.is_empty() {
+            let err_y = hint_y + (hint_lines.len().max(1) as i32) * s(22) + s(2);
+            let err_rc = RECT { left: card.left + s(22), top: err_y, right: brc.left - s(12), bottom: err_y + s(22) };
+            draw_text(hdc, &self.hotkey_error, err_rc, C_ACCENT_DARK, self.fonts.body14, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+
         let hovb = self.settings_hover.as_ref() == Some(&Action::SettingsDone);
         gp_round_rect(g, brc, s(10), Some(if hovb { C_ACCENT_DARK } else { C_ACCENT }), None, 0.0);
         draw_text(hdc, label, brc, C_WHITE, self.fonts.body15s, DT_CENTER_ALIGN | DT_VCENTER | DT_SINGLELINE);

@@ -55,6 +55,8 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetFocus, MapVirtualKeyW, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus, keybd_event, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, MAP_VIRTUAL_KEY_TYPE, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, MOD_WIN,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RIDEV_INPUTSINK,
@@ -82,7 +84,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETTEXT, WM_INPUT, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP,
-    WM_SETFOCUS,
+    WM_SETFOCUS, WM_HOTKEY, WM_KEYDOWN, WM_SYSKEYDOWN,
     WM_SETICON, WM_SETTEXT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
     WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
     WS_VISIBLE, ICON_BIG, ICON_SMALL, MINMAXINFO, SWP_NOZORDER, WS_CLIPCHILDREN, SYSTEM_METRICS_INDEX, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
@@ -109,12 +111,13 @@ const EM_GETFIRSTVISIBLELINE: u32 = 0x00CE;
 const EM_POSFROMCHAR: u32 = 0x00D6;
 const EC_LEFTMARGIN: u32 = 0x0001;
 const EC_RIGHTMARGIN: u32 = 0x0002;
+// Global show-selection-translation shortcut (registered with RegisterHotKey).
+// Default: Alt + X — left thumb on Alt, ring finger on the adjacent X key.
+const HOTKEY_ID: i32 = 0x4201;
+const DEFAULT_HOTKEY_MODS: u32 = 0x0001; // MOD_ALT
+const DEFAULT_HOTKEY_VK: u32 = 0x58;     // 'X'
 const CF_UNICODETEXT: u32 = 13;
 const RIDEV_INPUTSINK_CONST: u32 = RIDEV_INPUTSINK.0;
-// Raw Input usButtonFlags: BUTTON_5 down=0x0100 up=0x0200.
-// (0x0400/0x0800 are vertical/horizontal WHEEL flags, not side buttons.)
-const RI_MOUSE_BUTTON_5_DOWN: u16 = 0x0100;
-const RI_MOUSE_BUTTON_5_UP: u16 = 0x0200;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const WM_TRANS_RESULT: u32 = WM_APP + 1;
 const WM_DICT_RESULT: u32 = WM_APP + 2;
@@ -124,7 +127,6 @@ const WM_INDEX_RESULT: u32 = WM_APP + 6;
 const WM_SHOW_MAIN: u32 = WM_APP + 7;
 const WM_TRAY: u32 = WM_APP + 10;
 const TIMER_DEBOUNCE: usize = 1;
-const TIMER_PRESS: usize = 2;
 const TIMER_POLL: usize = 3;
 const TIMER_DICT: usize = 4;
 const TIMER_COPY: usize = 5;
@@ -272,6 +274,8 @@ pub enum Action {
     LangSelect { source: bool, code: String },
     SettingsDone,
     ToggleAutostart,
+    HotkeyCapture,
+    HotkeyReset,
     ManageDownload,
     ManageInstallLocal,
     ManageUninstall(usize),
@@ -470,6 +474,12 @@ pub struct AppState {
     pub settings_hits: Vec<(RECT, Action)>,
     pub settings_hover: Option<Action>,
     pub autostart: bool,
+    // Selection-translation hotkey (configurable in Settings)
+    pub hotkey_mods: u32,
+    pub hotkey_vk: u32,
+    pub hotkey_registered: bool,
+    pub hotkey_capturing: bool,
+    pub hotkey_error: String,
     pub manage_hits: Vec<(RECT, Action)>,
     pub manage_hover: Option<Action>,
     pub manage_scroll: i32,
@@ -499,8 +509,6 @@ pub struct AppState {
     pub pkg_tx2: Sender<PkgResult>,
     pub idx_tx2: Sender<IndexResult>,
     // Input/misc
-    pub press_start: Option<Instant>,
-    pub press_fired: bool,
     pub tray_added: bool,
     pub taskbar_created_msg: u32,
     pub capture: Arc<Mutex<Option<CaptureResult>>>,
@@ -509,6 +517,89 @@ pub struct AppState {
     pub out_orig: isize,
     pub lang_search_orig: isize,
     pub dl_search_orig: isize,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct AppConfig {
+    hotkey_mods: u32,
+    hotkey_vk: u32,
+}
+
+fn vk_to_name(vk: u32) -> String {
+    match vk {
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
+        0x20 => "空格".into(),
+        0x0D => "回车".into(),
+        0x09 => "Tab".into(),
+        0x1B => "Esc".into(),
+        0x08 => "退格".into(),
+        0x2E => "Delete".into(),
+        0x2D => "Insert".into(),
+        0x24 => "Home".into(),
+        0x23 => "End".into(),
+        0x21 => "PageUp".into(),
+        0x22 => "PageDown".into(),
+        0x25 => "←".into(),
+        0x26 => "↑".into(),
+        0x27 => "→".into(),
+        0x28 => "↓".into(),
+        0xBA => ";".into(),
+        0xBB => "=".into(),
+        0xBC => ",".into(),
+        0xBD => "-".into(),
+        0xBE => ".".into(),
+        0xBF => "/".into(),
+        0xC0 => "`".into(),
+        0xDB => "[".into(),
+        0xDC => "\\".into(),
+        0xDD => "]".into(),
+        0xDE => "'".into(),
+        _ => format!("VK_{:02X}", vk),
+    }
+}
+
+fn format_hotkey(mods: u32, vk: u32) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if mods & MOD_CONTROL.0 != 0 { parts.push("Ctrl".into()); }
+    if mods & MOD_ALT.0 != 0 { parts.push("Alt".into()); }
+    if mods & MOD_SHIFT.0 != 0 { parts.push("Shift".into()); }
+    if mods & MOD_WIN.0 != 0 { parts.push("Win".into()); }
+    parts.push(vk_to_name(vk));
+    parts.join(" + ")
+}
+
+fn is_modifier_vk(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
+fn validate_hotkey(mods: u32, vk: u32) -> Result<(), &'static str> {
+    if vk == 0 || is_modifier_vk(vk) {
+        return Err("请按下包含主按键的组合键");
+    }
+    // Requiring Ctrl or Alt keeps the shortcut out of ordinary typing and
+    // leaves Shift-only / Win-only OS shortcuts untouched.
+    if mods & (MOD_CONTROL.0 | MOD_ALT.0) == 0 {
+        return Err("快捷键需包含 Ctrl 或 Alt");
+    }
+    if mods == MOD_ALT.0 {
+        // Common Windows / menu / browser shortcuts.
+        if matches!(vk, 0x73 | 0x09 | 0x1B | 0x20 | 0x25 | 0x26 | 0x27 | 0x28 | 0x46 | 0x45 | 0x56 | 0x48 | 0x44) {
+            return Err("该组合为常用快捷键，请换一个");
+        }
+    }
+    if mods == MOD_CONTROL.0 && (0x41..=0x5A).contains(&vk) {
+        return Err("Ctrl + 字母多为常用快捷键，请改用 Alt + 按键");
+    }
+    if (mods == MOD_CONTROL.0 || mods == (MOD_CONTROL.0 | MOD_SHIFT.0)) && vk == 0x1B {
+        return Err("该组合被系统占用");
+    }
+    Ok(())
+}
+
+fn config_path() -> Option<PathBuf> {
+    env::var("USERPROFILE").ok().map(|p| PathBuf::from(p).join(".argos-translate").join("gui_config.json"))
 }
 
 unsafe fn app<'a>() -> &'a mut AppState {
@@ -1426,6 +1517,107 @@ impl AppState {
             if let Ok(s) = serde_json::to_string_pretty(&self.history) { let _ = fs::write(p, s); }
         }
     }
+
+    // Config / selection-translation hotkey
+    fn load_config(&mut self) {
+        if let Some(p) = config_path() {
+            if let Ok(data) = fs::read_to_string(&p) {
+                if let Ok(c) = serde_json::from_str::<AppConfig>(&data) {
+                    if validate_hotkey(c.hotkey_mods, c.hotkey_vk).is_ok() {
+                        self.hotkey_mods = c.hotkey_mods;
+                        self.hotkey_vk = c.hotkey_vk;
+                    }
+                }
+            }
+        }
+    }
+    fn save_config(&self) {
+        if let Some(p) = config_path() {
+            if let Some(parent) = p.parent() { let _ = fs::create_dir_all(parent); }
+            let c = AppConfig { hotkey_mods: self.hotkey_mods, hotkey_vk: self.hotkey_vk };
+            if let Ok(s) = serde_json::to_string_pretty(&c) { let _ = fs::write(p, s); }
+        }
+    }
+    pub fn hotkey_label(&self) -> String {
+        format_hotkey(self.hotkey_mods, self.hotkey_vk)
+    }
+    unsafe fn invalidate_settings(&self) {
+        if !self.hwnd_settings.0.is_null() {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd_settings, None, false);
+        }
+    }
+    unsafe fn unregister_hotkey(&mut self) {
+        if self.hotkey_registered && !self.hwnd.0.is_null() {
+            let _ = UnregisterHotKey(self.hwnd, HOTKEY_ID);
+        }
+        self.hotkey_registered = false;
+    }
+    unsafe fn register_hotkey_candidate(&mut self, mods: u32, vk: u32) -> bool {
+        if self.hwnd.0.is_null() { return false; }
+        self.unregister_hotkey();
+        let fs = HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT.0);
+        let ok = RegisterHotKey(self.hwnd, HOTKEY_ID, fs, vk).is_ok();
+        self.hotkey_registered = ok;
+        ok
+    }
+    pub unsafe fn register_hotkey(&mut self) -> bool {
+        let mods = self.hotkey_mods;
+        let vk = self.hotkey_vk;
+        self.register_hotkey_candidate(mods, vk)
+    }
+    pub unsafe fn start_hotkey_capture(&mut self) {
+        self.unregister_hotkey();
+        self.hotkey_capturing = true;
+        self.hotkey_error.clear();
+        let _ = SetForegroundWindow(self.hwnd_settings);
+        let _ = SetFocus(self.hwnd_settings);
+        self.invalidate_settings();
+    }
+    pub unsafe fn cancel_hotkey_capture(&mut self) {
+        if !self.hotkey_capturing { return; }
+        self.hotkey_capturing = false;
+        self.hotkey_error.clear();
+        if !self.register_hotkey() {
+            self.hotkey_error = "原快捷键注册失败，可能已被其他程序占用".into();
+        }
+        self.invalidate_settings();
+    }
+    pub unsafe fn apply_captured_hotkey(&mut self, vk: u32, mods: u32) {
+        if is_modifier_vk(vk) { return; }
+        let mods = mods & (MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_WIN.0);
+        if let Err(msg) = validate_hotkey(mods, vk) {
+            self.hotkey_error = msg.to_string();
+            self.invalidate_settings();
+            return;
+        }
+        if self.register_hotkey_candidate(mods, vk) {
+            self.hotkey_mods = mods;
+            self.hotkey_vk = vk;
+            self.hotkey_capturing = false;
+            self.hotkey_error.clear();
+            self.save_config();
+        } else {
+            self.hotkey_error = "该快捷键已被其他程序占用，请换一个".into();
+        }
+        self.invalidate_settings();
+    }
+    pub unsafe fn reset_hotkey_default(&mut self) {
+        self.hotkey_capturing = false;
+        let old_mods = self.hotkey_mods;
+        let old_vk = self.hotkey_vk;
+        if self.register_hotkey_candidate(DEFAULT_HOTKEY_MODS, DEFAULT_HOTKEY_VK) {
+            self.hotkey_mods = DEFAULT_HOTKEY_MODS;
+            self.hotkey_vk = DEFAULT_HOTKEY_VK;
+            self.hotkey_error.clear();
+            self.save_config();
+        } else {
+            if old_mods != DEFAULT_HOTKEY_MODS || old_vk != DEFAULT_HOTKEY_VK {
+                let _ = self.register_hotkey_candidate(old_mods, old_vk);
+            }
+            self.hotkey_error = "默认快捷键注册失败，可能已被其他程序占用".into();
+        }
+        self.invalidate_settings();
+    }
     pub fn add_history(&mut self, input: &str, output: &str, from: &str, to: &str) {
         let input = input.trim();
         if input.is_empty() { return; }
@@ -2171,7 +2363,14 @@ impl AppState {
                 self.hide_lang();
                 self.select_language(source, &code);
             }
-            Action::SettingsDone => unsafe { let _ = ShowWindow(self.hwnd_settings, SW_HIDE); },
+            Action::SettingsDone => unsafe {
+                if self.hotkey_capturing { self.cancel_hotkey_capture(); }
+                let _ = ShowWindow(self.hwnd_settings, SW_HIDE);
+            }
+            Action::HotkeyCapture => unsafe {
+                if self.hotkey_capturing { self.cancel_hotkey_capture(); } else { self.start_hotkey_capture(); }
+            },
+            Action::HotkeyReset => unsafe { self.reset_hotkey_default(); },
             Action::ToggleAutostart => {
                 let new_val = !self.autostart;
                 if set_autostart(new_val) {
@@ -2361,6 +2560,14 @@ impl AppState {
     pub fn open_settings(&mut self) {
         self.autostart = get_autostart();
         unsafe {
+            if self.hotkey_capturing { self.cancel_hotkey_capture(); }
+            if !self.hotkey_registered {
+                if self.register_hotkey() {
+                    self.hotkey_error.clear();
+                } else {
+                    self.hotkey_error = "当前快捷键注册失败，可能已被其他程序占用，请重新设置".into();
+                }
+            }
             if self.hwnd_settings.0.is_null() { return; }
             center_window_over(self.hwnd_settings, self.hwnd);
             let _ = ShowWindow(self.hwnd_settings, SW_SHOWNORMAL);
@@ -2483,7 +2690,6 @@ impl AppState {
 
     // Popup logic
     pub fn trigger_popup_capture(&mut self) {
-        let seq_before = unsafe { GetClipboardSequenceNumber() };
         self.capture_pos = unsafe {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -2491,7 +2697,21 @@ impl AppState {
         };
         if let Ok(mut g) = self.capture.lock() { *g = None; }
         let cap = self.capture.clone();
+        let hot_vk = self.hotkey_vk as u16;
         thread::spawn(move || {
+            // Wait briefly for the user to release the activation shortcut so
+            // the synthetic Ctrl+C is not polluted by Alt/Ctrl still held down.
+            for _ in 0..80 {
+                let any_down = unsafe {
+                    [0x10u16, 0x11, 0x12, 0x5B, 0x5C, hot_vk]
+                        .iter()
+                        .any(|&vk| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0)
+                };
+                if !any_down { break; }
+                thread::sleep(Duration::from_millis(10));
+            }
+            thread::sleep(Duration::from_millis(15));
+            let seq_before = unsafe { GetClipboardSequenceNumber() };
             send_ctrl_c(false);
             thread::sleep(Duration::from_millis(140));
             let mut seq_after = unsafe { GetClipboardSequenceNumber() };
@@ -2687,6 +2907,8 @@ impl AppState {
         if dw_type != 0 { return; }
         let flags = *(buf.as_ptr().add(28) as *const u16);
         // Global left-button observer: dismiss unpinned popup on outside click.
+        // Selection translation is triggered by the global keyboard shortcut
+        // (WM_HOTKEY) instead of the mouse forward side button.
         if flags & 0x0001 != 0 && self.popup.visible && !self.popup.pinned {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -2694,15 +2916,6 @@ impl AppState {
             if pt.x < rc.left || pt.x >= rc.right || pt.y < rc.top || pt.y >= rc.bottom {
                 self.hide_popup();
             }
-        }
-        if flags & RI_MOUSE_BUTTON_5_DOWN != 0 {
-            self.press_start = Some(Instant::now());
-            self.press_fired = false;
-            let _ = SetTimer(self.hwnd, TIMER_PRESS, 20, None);
-        } else if flags & RI_MOUSE_BUTTON_5_UP != 0 {
-            self.press_start = None;
-            self.press_fired = false;
-            let _ = KillTimer(self.hwnd, TIMER_PRESS);
         }
     }
     unsafe fn register_raw_input(&self) {
@@ -3065,6 +3278,7 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(app.icon.0 as isize));
             app.add_tray_icon();
             app.register_raw_input();
+            app.register_hotkey();
             LRESULT(0)
         }
         WM_PAINT => { paint_window_buffered(app, hwnd, 0); LRESULT(0) }
@@ -3114,16 +3328,6 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
             } else if id == TIMER_DICT {
                 let _ = KillTimer(hwnd, TIMER_DICT);
                 app.lookup_main_dictionary();
-            } else if id == TIMER_PRESS {
-                if let Some(start) = app.press_start {
-                    if !app.press_fired && start.elapsed() >= Duration::from_millis(500) {
-                        app.press_fired = true;
-                        let _ = KillTimer(hwnd, TIMER_PRESS);
-                        app.trigger_popup_capture();
-                    }
-                } else {
-                    let _ = KillTimer(hwnd, TIMER_PRESS);
-                }
             } else if id == TIMER_POLL {
                 app.poll_capture();
             } else if id == TIMER_COPY {
@@ -3163,6 +3367,12 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
             LRESULT(0)
         }
         WM_INPUT => { app.handle_raw_input(lparam); LRESULT(0) }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_ID {
+                app.trigger_popup_capture();
+            }
+            LRESULT(0)
+        }
         WM_TRANS_RESULT => { app.on_trans_result(); LRESULT(0) }
         WM_DICT_RESULT => { app.on_dict_result(); LRESULT(0) }
         WM_PKG_RESULT => { app.on_pkg_result(); LRESULT(0) }
@@ -3291,8 +3501,8 @@ unsafe fn proc_main(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_CONTEXTMENU | WM_RBUTTONUP => LRESULT(0),
         WM_CLOSE => { app.hide_to_tray(); LRESULT(0) }
         WM_DESTROY => {
+            app.unregister_hotkey();
             let _ = KillTimer(hwnd, TIMER_DEBOUNCE);
-            let _ = KillTimer(hwnd, TIMER_PRESS);
             let _ = KillTimer(hwnd, TIMER_DICT);
             let _ = KillTimer(hwnd, TIMER_POLL);
             let _ = KillTimer(hwnd, TIMER_TTS);
@@ -3450,6 +3660,27 @@ unsafe fn proc_lang(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lp
 }
 
 unsafe fn proc_aux(app: &mut AppState, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, kind: u8) -> LRESULT {
+    if kind == 0 && app.hotkey_capturing {
+        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+            let vk = wparam.0 as u32;
+            if vk == 0x1B {
+                app.cancel_hotkey_capture();
+                return LRESULT(0);
+            }
+            let down = |k: i32| -> bool { (GetAsyncKeyState(k) as u16 & 0x8000) != 0 };
+            let mut mods = 0u32;
+            if down(0x11) { mods |= MOD_CONTROL.0; }
+            if down(0x12) { mods |= MOD_ALT.0; }
+            if down(0x10) { mods |= MOD_SHIFT.0; }
+            if down(0x5B) || down(0x5C) { mods |= MOD_WIN.0; }
+            app.apply_captured_hotkey(vk, mods);
+            return LRESULT(0);
+        }
+        if msg == WM_KILLFOCUS {
+            app.cancel_hotkey_capture();
+            return LRESULT(0);
+        }
+    }
     match msg {
         WM_PAINT => {
             let k = match kind { 0 => 3, 1 => 4, _ => 5 };
@@ -3820,6 +4051,11 @@ fn main() {
         settings_hits: Vec::new(),
         settings_hover: None,
         autostart: false,
+        hotkey_mods: DEFAULT_HOTKEY_MODS,
+        hotkey_vk: DEFAULT_HOTKEY_VK,
+        hotkey_registered: false,
+        hotkey_capturing: false,
+        hotkey_error: String::new(),
         manage_hits: Vec::new(),
         manage_hover: None,
         manage_scroll: 0,
@@ -3847,8 +4083,6 @@ fn main() {
         idx_rx,
         pkg_tx2: pkg_tx.clone(),
         idx_tx2: idx_tx.clone(),
-        press_start: None,
-        press_fired: false,
         tray_added: false,
         taskbar_created_msg: taskbar_msg,
         capture: Arc::new(Mutex::new(None)),
@@ -3859,6 +4093,7 @@ fn main() {
         dl_search_orig: 0,
     });
     state.load_history();
+    state.load_config();
     state.reload_languages();
     let state_ptr = &mut *state as *mut AppState;
     APP_PTR.store(state_ptr, Ordering::Relaxed);
@@ -3926,7 +4161,7 @@ fn main() {
     }
 
     // Native dialog windows
-    let settings = create_native_window(hinst, "ArgosRustSettings", "设置", s(520), s(300), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU);
+    let settings = create_native_window(hinst, "ArgosRustSettings", "设置", s(540), s(400), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU);
     state.hwnd_settings = settings;
     let manage = create_native_window(hinst, "ArgosRustAux", "语言包管理", s(1120), s(640), WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0));
     state.hwnd_manage = manage;
